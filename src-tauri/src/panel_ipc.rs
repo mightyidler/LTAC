@@ -56,6 +56,7 @@ pub(super) enum Command {
     Keep(bool),
     Sleep(bool, Option<String>),
     Screen(bool, u32, bool, Option<String>),
+    GameBackground(game_background::Edit),
     LanguageChanged,
     Update,
 }
@@ -77,6 +78,7 @@ impl Command {
             Self::Screen(on, seconds, shortcut, key) => {
                 screen::set_screen_protection(state, app, on, seconds, shortcut, key).await
             }
+            Self::GameBackground(edit) => game_background::save_settings(state, app, edit).await,
             Self::LanguageChanged => tray
                 .send(native::Message::LanguageChanged)
                 .map_err(|error| error.to_string()),
@@ -115,7 +117,7 @@ impl Command {
     }
 }
 
-type Reply = std::result::Result<(), String>;
+pub(super) type Reply = std::result::Result<(), String>;
 
 #[derive(Serialize, Deserialize)]
 struct Request {

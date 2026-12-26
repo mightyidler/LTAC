@@ -5,6 +5,11 @@ use gpui::{
 use motion::{ease, ms, soft, symmetric, unit};
 
 const WIDTH: f32 = 375.;
+pub(super) const SLEEP_SWITCH: usize = 2;
+pub(super) const SCREEN_SWITCH: usize = 3;
+pub(super) const SCREEN_SHORTCUT_SWITCH: usize = 4;
+pub(super) const GAME_SWITCH: usize = 5;
+const SHORTCUT_ROW_HEIGHT: f32 = 52.;
 #[derive(Clone)]
 pub(super) enum Menu {
     More(String),
@@ -219,8 +224,9 @@ pub(super) struct Effects {
     pub cancelled: bool,
     pairing: Instant,
     ribbon: motion::RibbonFrame,
-    switches: [Instant; 5],
-    switch_press: [(bool, f32, Instant); 5],
+    switches: [Instant; 6],
+    switch_press: [(bool, f32, Instant); 6],
+    reveal_from: [f32; 6],
     shortcut_copy: [Option<ShortcutTransition>; 3],
     current: Option<Page>,
     outgoing: Option<Page>,
@@ -231,15 +237,41 @@ pub(super) struct Effects {
     header_scroll: (bool, f32, Instant),
     home_reveal: Option<Instant>,
 }
-fn flags(s: &Snapshot) -> [bool; 5] {
+fn flags(s: &Snapshot) -> [bool; 6] {
     [
         s.automatic,
         s.keep_tv_on,
         s.shortcut_enabled,
         s.screen_enabled,
         s.screen_shortcut_enabled,
+        s.game_background.enabled,
     ]
 }
+
+fn reveal_progress(from: f32, enabled: bool, age: f32) -> f32 {
+    let target = f32::from(enabled);
+    let duration = if enabled { 300. } else { 240. };
+    let duration = duration * (0.5 + 0.5 * (target - from).abs());
+    let progress = if enabled {
+        soft(age / duration)
+    } else {
+        ease(age / duration, 0.3, 0., 0.32, 1.)
+    };
+    from + (target - from) * progress
+}
+
+#[test]
+fn disclosure_reverses_from_its_current_position() {
+    let open = reveal_progress(0., true, 100.);
+    assert!(open > 0. && open < 1.);
+    assert_eq!(reveal_progress(open, false, 0.), open);
+    let closing = reveal_progress(open, false, 60.);
+    assert!(closing > 0. && closing < open);
+    assert_eq!(reveal_progress(closing, true, 0.), closing);
+    assert_eq!(reveal_progress(closing, true, 300.), 1.);
+    assert_eq!(reveal_progress(open, false, 240.), 0.);
+}
+
 impl Effects {
     fn switch_pressed(&self, index: usize) -> f32 {
         let (pressed, from, started) = self.switch_press[index];
@@ -269,8 +301,9 @@ impl Effects {
             cancelled: false,
             pairing: now,
             ribbon: Default::default(),
-            switches: [past; 5],
-            switch_press: [(false, 0., past); 5],
+            switches: [past; 6],
+            switch_press: [(false, 0., past); 6],
+            reveal_from: flags(s).map(f32::from),
             shortcut_copy: [None, None, None],
             current: None,
             outgoing: None,
@@ -286,6 +319,7 @@ impl Effects {
         let now = Instant::now();
         for (i, (a, b)) in flags(old).into_iter().zip(flags(new)).enumerate() {
             if a != b {
+                self.reveal_from[i] = self.reveal(i, a);
                 self.switches[i] = now;
             }
         }
@@ -305,6 +339,14 @@ impl Effects {
         if new.stage == "pairing" && old.stage != "pairing" {
             self.begin();
         }
+    }
+
+    pub(super) fn reveal(&self, index: usize, enabled: bool) -> f32 {
+        reveal_progress(
+            self.reveal_from[index],
+            enabled,
+            self.time(self.switches[index]),
+        )
     }
     pub fn open_menu(&mut self, kind: Menu, cursor: usize) {
         self.menu = Some(MenuMotion {
@@ -555,6 +597,25 @@ fn click(id: impl Into<String>, action: Action, cx: &Context<Panel>) -> Stateful
     button(id, action, cx).hover(move |s| s.bg(hover))
 }
 
+fn settings_link(
+    id: &'static str,
+    title: &'static str,
+    value: impl Into<gpui::SharedString>,
+    page: Page,
+    cx: &Context<Panel>,
+) -> Div {
+    let p = Paint::new(cx);
+    row().justify_between().child(title).child(
+        click(id, Action::Go(page), cx)
+            .h(px(28.))
+            .pl(px(8.))
+            .pr(px(4.))
+            .text_color(p.label)
+            .child(value.into())
+            .child(icon("right", 20., p.label)),
+    )
+}
+
 fn button(id: impl Into<String>, action: Action, cx: &Context<Panel>) -> Stateful<Div> {
     action_control(id, action, cx).active(|s| s.opacity(0.75))
 }
@@ -701,23 +762,19 @@ impl Panel {
     }
 
     fn expand(&self, index: usize, height: f32, content: impl FnOnce() -> Div) -> Div {
-        let age = self.effects.time(self.effects.switches[index]);
-        let on = flags(&self.data)[index];
-        let h = if on {
-            soft(age / 350.)
-        } else {
-            1. - soft((age - 80.) / 250.)
-        };
-        let alpha = if on {
-            symmetric((age - 40.) / 250.)
-        } else {
-            1. - symmetric(age / 150.)
-        };
+        let progress = self.effects.reveal(index, flags(&self.data)[index]);
         col()
-            .h(px(height * h))
+            .h(px(height * progress))
             .overflow_hidden()
-            .opacity(alpha)
-            .when(h > 0., |d| d.child(content()))
+            .when(progress > 0., |panel| {
+                panel.child(
+                    col()
+                        .relative()
+                        .top(px(-14. * (1. - progress)))
+                        .opacity(symmetric((progress - 0.1) / 0.8))
+                        .child(content()),
+                )
+            })
     }
 
     fn shortcut_copy(&self, target: Shortcut) -> ShortcutCopy {
@@ -922,6 +979,16 @@ impl Panel {
     fn home(&self, window: &Window, cx: &Context<Self>) -> Div {
         let s = &self.data;
         let p = Paint::new(cx);
+        let game_count = s.game_background.games.len();
+        let game_summary = if game_count == 0 {
+            self.t("등록된 게임 없음").to_owned()
+        } else {
+            match self.language {
+                Language::Korean => format!("{game_count}개 등록됨"),
+                Language::English => format!("{game_count} registered"),
+                Language::Japanese => format!("{game_count}件登録済み"),
+            }
+        };
         let reveal_age = self.effects.home_reveal.map_or(f32::INFINITY, |start| {
             self.effects.time(start)
                 - if self.effects.outgoing == Some(Page::Connection) {
@@ -1044,28 +1111,30 @@ impl Panel {
             ));
         }
         let toggle = |i, title, copy, a| self.switch(i, self.t(title), self.t(copy), a, cx);
-        let sleep = self.expand(2, 52., || self.key_row(Shortcut::Sleep, window, cx));
+        let sleep = self.expand(SLEEP_SWITCH, SHORTCUT_ROW_HEIGHT, || {
+            self.key_row(Shortcut::Sleep, window, cx)
+        });
+        let screen_key_progress = self
+            .effects
+            .reveal(SCREEN_SHORTCUT_SWITCH, s.screen_shortcut_enabled);
         let screen = || {
-            let screen_key = self.expand(4, 52., || self.key_row(Shortcut::Screen, window, cx));
+            let screen_key = self.expand(SCREEN_SHORTCUT_SWITCH, SHORTCUT_ROW_HEIGHT, || {
+                self.key_row(Shortcut::Screen, window, cx)
+            });
             col()
                 .child(
-                    row()
-                        .justify_between()
-                        .pb(px(16.))
-                        .child(self.t("화면 보호 시작 시간"))
-                        .child(
-                            click("seconds", Action::Go(Page::ScreenTime), cx)
-                                .h(px(28.))
-                                .pl(px(8.))
-                                .pr(px(4.))
-                                .text_color(p.label)
-                                .child(time_label(s.screen_timeout_seconds, self.language))
-                                .child(icon("right", 20., p.label)),
-                        ),
+                    settings_link(
+                        "seconds",
+                        self.t("화면 보호 시작 시간"),
+                        time_label(s.screen_timeout_seconds, self.language),
+                        Page::ScreenTime,
+                        cx,
+                    )
+                    .pb(px(16.)),
                 )
                 .child(p.line())
                 .child(toggle(
-                    4,
+                    SCREEN_SHORTCUT_SWITCH,
                     "화면 보호 단축키",
                     "PC 단축키로 TV 화면을 끄고 켭니다",
                     Action::Screen(s.screen_enabled, !s.screen_shortcut_enabled),
@@ -1089,7 +1158,7 @@ impl Panel {
             )))
             .child(appear(p.line()))
             .child(appear(toggle(
-                2,
+                SLEEP_SWITCH,
                 "절전 단축키",
                 "PC와 TV를 함께 절전 상태로 전환합니다",
                 Action::Sleep(!s.shortcut_enabled),
@@ -1097,16 +1166,43 @@ impl Panel {
             .child(appear(sleep))
             .child(appear(p.heading(self.t("화면 보호")).mt(px(16.))))
             .child(appear(toggle(
-                3,
+                SCREEN_SWITCH,
                 "자동 화면 보호",
                 "PC 미사용 시 화면을 끕니다",
                 Action::Screen(!s.screen_enabled, s.screen_shortcut_enabled),
             )))
             .child(appear(self.expand(
-                3,
-                117. + 52. * if s.screen_shortcut_enabled { 1. } else { 0. },
+                SCREEN_SWITCH,
+                117. + SHORTCUT_ROW_HEIGHT * screen_key_progress,
                 screen,
             )))
+            .child(appear(p.heading(self.t("게임")).mt(px(16.))))
+            .child(appear(toggle(
+                GAME_SWITCH,
+                "게임 집중 모드",
+                "플레이 중 바탕화면을 어둡게 유지합니다",
+                Action::GameBackground(game_background::Edit::Enable(!s.game_background.enabled)),
+            )))
+            .child(appear(self.expand(GAME_SWITCH, 52., || {
+                settings_link(
+                    "registered-games",
+                    self.t("게임 관리"),
+                    game_summary,
+                    Page::Games,
+                    cx,
+                )
+                .h(px(52.))
+            })))
+            .when(s.game_background_error, |content| {
+                content.child(
+                    label(
+                        self.t("Windows 배경을 변경하지 못했어요. 다시 시도하고 있습니다."),
+                        12.,
+                        16.,
+                    )
+                    .text_color(p.red),
+                )
+            })
             .child(appear(p.heading(self.t("일반")).mt(px(16.))));
         for (id, key, value, page) in [
             ("lang", "언어", language_name(self.language), Page::Language),
@@ -1116,15 +1212,7 @@ impl Panel {
                 content = content.child(appear(p.line()))
             }
             content = content.child(appear(
-                row().h(px(52.)).justify_between().child(self.t(key)).child(
-                    click(id, Action::Go(page), cx)
-                        .h(px(28.))
-                        .pl(px(8.))
-                        .pr(px(4.))
-                        .text_color(p.label)
-                        .child(value)
-                        .child(icon("right", 20., p.label)),
-                ),
+                settings_link(id, self.t(key), value, page, cx).h(px(52.)),
             ));
         }
         content = content.child(appear(
@@ -1537,6 +1625,173 @@ impl Panel {
             })
     }
 
+    fn games(&self, cx: &Context<Self>) -> Div {
+        let p = Paint::new(cx);
+        let games = &self.data.game_background.games;
+        let running = self
+            .running_games
+            .as_ref()
+            .and_then(|result| result.as_ref().ok());
+        let game_row = |path: &Path, title: String, subtitle: String, edit, registered: bool| {
+            let action_label =
+                |text| label(self.t(text), 13., 18.).font_weight(FontWeight(p.weight + 100.));
+            let control = if self.game_edits.contains_key(path) {
+                center()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .when(registered, |d| d.border_1().border_color(p.control))
+                    .when(!registered, |d| d.bg(p.subtle))
+                    .text_color(p.secondary)
+                    .child(action_label(if registered {
+                        "해제 중"
+                    } else {
+                        "등록 중"
+                    }))
+                    .into_any_element()
+            } else {
+                let action = button(
+                    format!("game-{}", path.display()),
+                    Action::GameBackground(edit),
+                    cx,
+                )
+                .h(px(28.))
+                .px(px(8.));
+                if registered {
+                    action
+                        .border_1()
+                        .border_color(p.off)
+                        .text_color(p.label)
+                        .hover(move |s| s.border_color(p.label.opacity(0.4)))
+                        .child(action_label("등록 해제"))
+                        .into_any_element()
+                } else {
+                    action
+                        .bg(p.control)
+                        .text_color(p.text)
+                        .hover(move |s| s.bg(p.hover))
+                        .child(action_label("등록"))
+                        .into_any_element()
+                }
+            };
+            let app_icon = match self.game_icons.get(path).and_then(|icon| icon.as_ref()) {
+                Some(image) => gpui::img(image.clone()).size(px(24.)).into_any_element(),
+                None => center()
+                    .size(px(24.))
+                    .rounded(px(5.))
+                    .bg(p.control)
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .h(px(11.))
+                            .rounded(px(2.))
+                            .border_1()
+                            .border_color(p.label)
+                            .child(div().mt(px(2.)).h(px(1.)).bg(p.label)),
+                    )
+                    .into_any_element(),
+            };
+            row()
+                .min_h(px(48.))
+                .gap(px(10.))
+                .py(px(6.))
+                .child(center().size(px(24.)).child(app_icon))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(label(title, 15., 20.).truncate())
+                        .when(!subtitle.is_empty(), |d| {
+                            d.child(label(subtitle, 12., 16.).text_color(p.secondary).truncate())
+                        }),
+                )
+                .child(control)
+        };
+        let executable_name = |path: &Path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        };
+        let candidates: Vec<_> = running
+            .into_iter()
+            .flatten()
+            .filter(|game| {
+                !games
+                    .iter()
+                    .any(|path| game_background::same_path(path, &game.path))
+            })
+            .collect();
+        let empty_text = match &self.running_games {
+            None => "실행 중인 앱을 확인하고 있어요.",
+            Some(Err(())) => "앱 목록을 읽지 못했어요. 다시 확인하고 있습니다.",
+            Some(Ok(_)) => "추가할 게임이 보이지 않으면 게임 창을 먼저 여세요.",
+        };
+        col()
+            .relative()
+            .h_full()
+            .child(
+                col()
+                    .id("games-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.games_scroll)
+                    .px(px(15.))
+                    .py(px(16.))
+                    .child(p.heading(self.t("등록된 게임")).mb(px(8.)))
+                    .when(games.is_empty(), |d| {
+                        d.child(
+                            label(self.t("아직 등록된 게임이 없어요."), 13., 19.)
+                                .py(px(8.))
+                                .text_color(p.secondary),
+                        )
+                    })
+                    .children(games.iter().map(|path| {
+                        let exe = executable_name(path);
+                        let title = self
+                            .data
+                            .game_background
+                            .titles
+                            .get(path)
+                            .cloned()
+                            .unwrap_or_else(|| exe.clone());
+                        let subtitle = if title == exe { String::new() } else { exe };
+                        game_row(
+                            path,
+                            title,
+                            subtitle,
+                            game_background::Edit::Remove(path.clone()),
+                            true,
+                        )
+                    }))
+                    .child(p.line().my(px(16.)))
+                    .child(p.heading(self.t("실행 중인 앱")).mb(px(8.)))
+                    .when(candidates.is_empty(), |d| {
+                        d.child(
+                            label(self.t(empty_text), 13., 19.)
+                                .py(px(8.))
+                                .text_color(p.secondary),
+                        )
+                    })
+                    .children(candidates.into_iter().map(|game| {
+                        game_row(
+                            &game.path,
+                            game.title.clone(),
+                            executable_name(&game.path),
+                            game_background::Edit::Add(game.clone()),
+                            false,
+                        )
+                    })),
+            )
+            .child(div().absolute().inset_0().on_scroll(self.games_wheel.bind(
+                &self.games_scroll,
+                self.effects.motion,
+                cx.entity_id(),
+            )))
+    }
+
     fn layer(&self, page: &Page, x: f32, opacity: f32, window: &Window, cx: &Context<Self>) -> Div {
         let body = match page {
             Page::Home => self.home(window, cx),
@@ -1546,6 +1801,7 @@ impl Panel {
             Page::Language => self.preference(true, cx),
             Page::Theme => self.preference(false, cx),
             Page::ScreenTime => self.screen_time(cx),
+            Page::Games => self.games(cx),
         };
         div()
             .absolute()
@@ -1828,6 +2084,7 @@ impl Panel {
             Page::Language => Some("언어"),
             Page::Theme => Some("테마"),
             Page::ScreenTime => Some("화면 보호 시작 시간"),
+            Page::Games => Some("게임 관리"),
             _ => None,
         };
         if let Some(title) = title {
@@ -1902,6 +2159,7 @@ impl Render for Panel {
             Page::Home => self.scroll.offset().y < px(-0.5),
             Page::Choose => self.choices_scroll.offset().y < px(-0.5),
             Page::ScreenTime => self.time_scroll.offset().y < px(-0.5),
+            Page::Games => self.games_scroll.offset().y < px(-0.5),
             _ => false,
         };
         if scrolled != self.effects.header_scroll.0 {

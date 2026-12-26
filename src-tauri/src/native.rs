@@ -402,6 +402,7 @@ pub fn run() -> Result<()> {
     if let Some(child) = settings {
         child.close();
     }
+    desktop.game_background.stop();
     runtime.block_on(stop_watcher(&desktop));
     result?;
     desktop

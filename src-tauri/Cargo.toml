@@ -31,7 +31,8 @@ reqwest = { version = "0.12", default-features = false, features = ["native-tls"
 semver = "1"
 minisign-verify = "0.2"
 base64 = "0.22"
-windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_Security", "Win32_System_Threading"] }
+windows = { version = "0.62", features = ["Win32_Graphics_Dwm", "Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_Security", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_RemoteDesktop", "Win32_Graphics_Gdi"] }
 
 [dev-dependencies]
 minisign = "0.9.1"

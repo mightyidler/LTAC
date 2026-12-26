@@ -18,6 +18,10 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[path = "game_background.rs"]
+mod game_background;
+#[path = "game_icons.rs"]
+mod game_icons;
 #[path = "locale.rs"]
 mod locale;
 #[path = "native.rs"]
@@ -78,6 +82,8 @@ pub struct Snapshot {
     screen_timeout_seconds: u32,
     screen_shortcut_enabled: bool,
     screen_shortcut: Option<String>,
+    game_background: game_background::Settings,
+    game_background_error: bool,
     update_status: panel_ipc::UpdateStatus,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -97,6 +103,7 @@ struct Preferences {
     screen_timeout_seconds: u32,
     screen_shortcut_enabled: bool,
     screen_shortcut: Option<String>,
+    game_background: game_background::Settings,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -109,6 +116,7 @@ impl Default for Preferences {
             screen_timeout_seconds: ltac::screen_protection::DEFAULT_SECONDS,
             screen_shortcut_enabled: false,
             screen_shortcut: None,
+            game_background: Default::default(),
         }
     }
 }
@@ -123,6 +131,7 @@ impl From<&Snapshot> for Preferences {
             screen_timeout_seconds: s.screen_timeout_seconds,
             screen_shortcut_enabled: s.screen_shortcut_enabled,
             screen_shortcut: s.screen_shortcut.clone(),
+            game_background: s.game_background.clone(),
         }
     }
 }
@@ -141,6 +150,7 @@ pub struct Desktop {
     discovery_cancel: tokio::sync::Notify,
     hotkey: ui::Hotkey,
     screen_hotkey: ui::Hotkey,
+    game_background: game_background::Monitor,
     screen_toggle: tokio::sync::mpsc::Sender<()>,
     screen_changed: tokio::sync::Notify,
     screen_epoch: std::sync::atomic::AtomicU64,
@@ -216,10 +226,13 @@ fn save_preferences(config: &Path, automatic: bool) -> Result<()> {
     write_preferences(config, &preferences)
 }
 fn write_preferences(config: &Path, preferences: &Preferences) -> Result<()> {
-    let path = preferences_path(config);
+    write_json(&preferences_path(config), preferences)
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let mut file =
         tempfile::NamedTempFile::new_in(path.parent().context("No settings directory")?)?;
-    file.write_all(&serde_json::to_vec_pretty(&preferences)?)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
@@ -279,6 +292,8 @@ fn initial_view(
         },
         screen_shortcut_enabled: preferences.screen_shortcut_enabled,
         screen_shortcut: preferences.screen_shortcut.clone(),
+        game_background: preferences.game_background.clone(),
+        game_background_error: false,
         update_status: panel_ipc::UpdateStatus::Idle,
     };
     if let Some(config) = saved.first().or(legacy.as_ref()) {
@@ -296,6 +311,9 @@ fn initial_view(
 
 fn observe(view: &RwLock<Snapshot>, app: &Backend, event: &str, data: &Value) {
     match event {
+        "game_background_status" => update(view, app, |s| {
+            s.game_background_error = data["error"].is_string();
+        }),
         "connection_saved" => update(view, app, |s| {
             s.power = data["state"]["kind"].as_str().unwrap_or("unknown").into();
             s.checked_at = Some(now());
@@ -962,6 +980,11 @@ fn setup(app: &Backend) -> Result<Arc<Desktop>> {
             s.error = Some(error);
         });
     }
+    let game_background = game_background::Monitor::start(
+        directory.join("game-background-restore.json"),
+        preferences.game_background,
+        journal.clone(),
+    )?;
     let desktop = Arc::new(Desktop {
         path,
         journal,
@@ -976,6 +999,7 @@ fn setup(app: &Backend) -> Result<Arc<Desktop>> {
         discovery_cancel: tokio::sync::Notify::new(),
         hotkey,
         screen_hotkey,
+        game_background,
         screen_toggle,
         screen_changed: tokio::sync::Notify::new(),
         screen_epoch: std::sync::atomic::AtomicU64::new(0),

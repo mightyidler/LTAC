@@ -42,6 +42,7 @@ enum Page {
     Language,
     Theme,
     ScreenTime,
+    Games,
     Choose,
     Connection,
     Edit(Option<String>),
@@ -72,6 +73,7 @@ enum Action {
     Keep,
     Sleep(bool),
     Screen(bool, bool),
+    GameBackground(game_background::Edit),
     Record(Shortcut),
     Language(Language),
     Theme(Appearance),
@@ -141,6 +143,12 @@ pub(super) struct Panel {
     choices_wheel: motion::WheelScroll,
     time_scroll: gpui::ScrollHandle,
     time_wheel: motion::WheelScroll,
+    games_scroll: gpui::ScrollHandle,
+    games_wheel: motion::WheelScroll,
+    running_games: Option<std::result::Result<Vec<game_background::RunningGame>, ()>>,
+    games_scan: Option<Task<()>>,
+    game_icons: game_icons::Cache,
+    game_edits: std::collections::BTreeMap<PathBuf, bool>,
     recording: Option<Shortcut>,
     shortcut_phase: ShortcutPhase,
     recorder: gpui::FocusHandle,
@@ -236,7 +244,14 @@ impl Panel {
                             {
                                 this.page = Page::Home
                             }
+                            if this.page == Page::Games && !next.game_background.enabled {
+                                this.games_scan = None;
+                                this.page = Page::Home;
+                            }
                             this.update_status = next.update_status;
+                            this.game_edits.retain(|path, adding| {
+                                next.game_background.games.contains(path) != *adding
+                            });
                             this.data = next;
                             cx.notify();
                         })
@@ -307,6 +322,12 @@ impl Panel {
             choices_wheel: Default::default(),
             time_scroll: Default::default(),
             time_wheel: Default::default(),
+            games_scroll: Default::default(),
+            games_wheel: Default::default(),
+            running_games: None,
+            games_scan: None,
+            game_icons: Default::default(),
+            game_edits: Default::default(),
             data,
             _subscription: subscription,
         }
@@ -376,13 +397,31 @@ impl Panel {
                     self.fields = segments(device, window, cx);
                 }
                 if page == Page::ScreenTime {
+                    if !self.data.screen_enabled {
+                        return;
+                    }
                     self.reveal_saved_time();
+                }
+                if page == Page::Games {
+                    if !self.data.game_background.enabled {
+                        return;
+                    }
+                    self.watch_running_games(cx);
                 }
                 self.page = page;
                 cx.notify();
                 return;
             }
             Action::Record(target) => {
+                let enabled = match target {
+                    Shortcut::Sleep => self.data.shortcut_enabled,
+                    Shortcut::Screen => {
+                        self.data.screen_enabled && self.data.screen_shortcut_enabled
+                    }
+                };
+                if !enabled {
+                    return;
+                }
                 if self.recording == Some(target) {
                     cx.notify();
                     return;
@@ -396,6 +435,7 @@ impl Panel {
             }
             Action::Back if self.page != Page::Home && self.page != Page::Connection => {
                 self.cancel_recording(cx);
+                self.games_scan = None;
                 self.page = Page::Home;
                 cx.notify();
                 return;
@@ -414,6 +454,53 @@ impl Panel {
             self.notice = Some(error);
         }
         cx.notify();
+    }
+
+    fn watch_running_games(&mut self, cx: &mut Context<Self>) {
+        self.running_games = None;
+        self.games_scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        let background = cx.background_executor().clone();
+        let mut icons = self.game_icons.clone();
+        self.games_scan = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(mut paths) =
+                    this.update(cx, |panel, _| panel.data.game_background.games.clone())
+                else {
+                    break;
+                };
+                let (next, loaded) = background
+                    .spawn(async move {
+                        let games = game_background::running_games().map_err(|_| ());
+                        if let Ok(games) = &games {
+                            paths.extend(games.iter().map(|game| game.path.clone()));
+                        }
+                        game_icons::update(&mut icons, &paths);
+                        (games, icons)
+                    })
+                    .await;
+                icons = loaded;
+                if !this
+                    .update(cx, |panel, cx| {
+                        if panel.page != Page::Games {
+                            return false;
+                        }
+                        if panel.running_games.as_ref() != Some(&next)
+                            || panel.game_icons.keys().ne(icons.keys())
+                        {
+                            panel.running_games = Some(next);
+                            panel.game_icons = icons.clone();
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                background.timer(Duration::from_secs(2)).await;
+            }
+        }));
     }
 
     fn save_preference(&self, file: &str, value: &str) -> std::result::Result<(), String> {
@@ -552,6 +639,7 @@ impl Panel {
                 shortcut,
                 s.screen_shortcut.clone(),
             ),
+            Action::GameBackground(edit) => Command::GameBackground(edit),
             Action::Assign(target, key) => match target {
                 Shortcut::Sleep => Command::Sleep(true, Some(key)),
                 Shortcut::Screen => {
@@ -561,7 +649,25 @@ impl Panel {
         };
         let updating = matches!(command, Command::Update);
         let edited = matches!(command, Command::Edit(..));
+        let game_edit = match &command {
+            Command::GameBackground(game_background::Edit::Add(game)) => {
+                Some((game.path.clone(), true))
+            }
+            Command::GameBackground(game_background::Edit::Remove(path)) => {
+                Some((path.clone(), false))
+            }
+            _ => None,
+        };
+        if game_edit
+            .as_ref()
+            .is_some_and(|(path, _)| self.game_edits.contains_key(path))
+        {
+            return Ok(());
+        }
         let reply = self.client.as_mut().ok_or("Preview")?.send(command)?;
+        if let Some((path, adding)) = &game_edit {
+            self.game_edits.insert(path.clone(), *adding);
+        }
         if updating {
             self.update_status = UpdateStatus::Checking;
         }
@@ -585,6 +691,11 @@ impl Panel {
                 }
                 if updating && result.is_err() {
                     this.update_status = UpdateStatus::Retry;
+                }
+                if let Some((path, _)) = &game_edit
+                    && result.is_err()
+                {
+                    this.game_edits.remove(path);
                 }
                 match result {
                     Err(error) => this.notice = Some(error),
@@ -1044,6 +1155,181 @@ fn render_native_pages() {
                             panel.read_with(cx, |panel, _| panel.time_scroll.offset().y > offset)
                         );
                     }
+                }
+                let explorer =
+                    PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("explorer.exe");
+                if capture_frames {
+                    if std::env::var_os("LTAC_TEST_GAME_DARK").is_some() {
+                        window
+                            .update(cx, |_, window, cx| Appearance::Dark.apply(window, cx))
+                            .unwrap();
+                    }
+                    input_window
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_event(
+                                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                                    position: gpui::point(px(180.), px(250.)),
+                                    pressed_button: None,
+                                    modifiers: Default::default(),
+                                }),
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                    println!("Game settings home ready");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(900))
+                        .await;
+                }
+                panel.update(cx, |panel, cx| {
+                    let mut next = panel.data.clone();
+                    next.game_background.games.push(explorer.clone());
+                    next.game_background
+                        .titles
+                        .insert(explorer.clone(), "파일 탐색기".into());
+                    next.game_background.enabled = true;
+                    panel.effects.accept(&panel.data, &next);
+                    panel.data = next;
+                    cx.notify();
+                });
+                if capture_frames {
+                    println!("Game management opening");
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                assert_eq!(
+                    panel.read_with(cx, |panel, _| panel
+                        .effects
+                        .reveal(layout::GAME_SWITCH, true)),
+                    1.
+                );
+                if capture_frames {
+                    println!("Registered game settings ready");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(900))
+                        .await;
+                }
+                window
+                    .update(cx, |_, window, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.act(Action::Go(Page::Games), window, cx)
+                        });
+                    })
+                    .unwrap();
+                for _ in 0..40 {
+                    if panel.read_with(cx, |panel, _| {
+                        panel.page == Page::Games
+                            && matches!(panel.running_games, Some(Ok(_)))
+                            && matches!(panel.game_icons.get(&explorer), Some(Some(_)))
+                    }) {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                assert!(panel.read_with(cx, |panel, _| matches!(
+                    panel.game_icons.get(&explorer),
+                    Some(Some(_))
+                )));
+                if capture_frames {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    println!("Game management ready");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1200))
+                        .await;
+                }
+                window
+                    .update(cx, |_, window, cx| {
+                        panel.update(cx, |panel, cx| panel.act(Action::Back, window, cx));
+                    })
+                    .unwrap();
+                assert!(panel.read_with(cx, |panel, _| panel.games_scan.is_none()));
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                window
+                    .update(cx, |_, window, cx| {
+                        panel.update(cx, |panel, cx| {
+                            let mut next = panel.data.clone();
+                            next.game_background.enabled = false;
+                            panel.effects.accept(&panel.data, &next);
+                            panel.data = next;
+                            panel.act(Action::Go(Page::Games), window, cx);
+                            assert!(panel.page == Page::Home);
+                            cx.notify();
+                        });
+                    })
+                    .unwrap();
+                if capture_frames {
+                    println!("Game management closing");
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(280))
+                    .await;
+                assert_eq!(
+                    panel.read_with(cx, |panel, _| panel
+                        .effects
+                        .reveal(layout::GAME_SWITCH, false)),
+                    0.
+                );
+                if capture_frames {
+                    println!("Game management closed");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                }
+                panel.update(cx, |panel, cx| {
+                    let mut next = panel.data.clone();
+                    next.shortcut_enabled = true;
+                    next.screen_shortcut_enabled = true;
+                    panel.effects.accept(&panel.data, &next);
+                    panel.data = next;
+                    panel.scroll.set_offset(gpui::point(px(0.), px(-220.)));
+                    cx.notify();
+                });
+                if capture_frames {
+                    println!("Shortcut settings opening");
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                assert!(panel.read_with(cx, |panel, _| {
+                    panel.effects.reveal(layout::SLEEP_SWITCH, true) == 1.
+                        && panel.effects.reveal(layout::SCREEN_SHORTCUT_SWITCH, true) == 1.
+                }));
+                if capture_frames {
+                    println!("Shortcut settings open");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(650))
+                        .await;
+                }
+                panel.update(cx, |panel, cx| {
+                    let mut next = panel.data.clone();
+                    next.shortcut_enabled = false;
+                    next.screen_enabled = false;
+                    panel.effects.accept(&panel.data, &next);
+                    panel.data = next;
+                    cx.notify();
+                });
+                if capture_frames {
+                    println!("Shared settings closing");
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(280))
+                    .await;
+                assert!(panel.read_with(cx, |panel, _| {
+                    panel.effects.reveal(layout::SLEEP_SWITCH, false) == 0.
+                        && panel.effects.reveal(layout::SCREEN_SWITCH, false) == 0.
+                }));
+                if capture_frames {
+                    println!("Shared settings closed");
+                    cx.background_executor()
+                        .timer(Duration::from_millis(650))
+                        .await;
                 }
                 memory("GPUI fixture with window");
                 input_window

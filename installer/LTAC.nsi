@@ -1,0 +1,143 @@
+Unicode true
+RequestExecutionLevel admin
+CRCCheck force
+SetCompressor /SOLID lzma
+
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+!include "x64.nsh"
+
+!define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\LTAC"
+!define LOCATION "Software\LTAC\LTAC"
+Name "LTAC"
+OutFile "${OUTPUT}"
+InstallDir "$PROGRAMFILES64\LTAC"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey "ProductName" "LTAC"
+VIAddVersionKey "FileDescription" "LTAC Setup"
+VIAddVersionKey "CompanyName" "LTAC"
+VIAddVersionKey "LegalCopyright" "LTAC contributors"
+VIAddVersionKey "FileVersion" "${VERSION}"
+!define MUI_ICON "..\resources\icons\app\icon.ico"
+!define MUI_UNICON "..\resources\icons\app\icon.ico"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION StartDesktop
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Korean"
+!insertmacro MUI_LANGUAGE "Japanese"
+
+!macro Service ACTION
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Manage-Service.ps1" -Action ${ACTION} -InstallDirectory "$INSTDIR"'
+  Pop $0
+  ${If} $0 != 0
+    SetErrorLevel 1
+    Abort "LTAC service operation failed (${ACTION}, exit $0)."
+  ${EndIf}
+!macroend
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "LTAC requires 64-bit Windows."
+    Abort
+  ${EndIf}
+  SetRegView 64
+  SetShellVarContext all
+  ; The previous installer recorded its actual destination here.
+  ReadRegStr $0 HKLM "${LOCATION}" ""
+  ${If} $0 != ""
+    StrCpy $INSTDIR $0
+  ${Else}
+    StrCpy $INSTDIR "$PROGRAMFILES64\LTAC"
+  ${EndIf}
+  ; Only keep destinations below the 64-bit Program Files folder.
+  GetFullPathName $INSTDIR "$INSTDIR"
+  StrCpy $0 "$PROGRAMFILES64\"
+  StrLen $1 $0
+  StrCpy $2 "$INSTDIR" $1
+  ${If} $2 != $0
+    SetErrorLevel 1
+    Abort "LTAC must be installed inside Program Files."
+  ${EndIf}
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/P" $1
+  ${IfNot} ${Errors}
+    SetSilent silent
+  ${EndIf}
+FunctionEnd
+
+Function StartDesktop
+  ; Let the interactive Explorer shell open LTAC at the user's privilege level.
+  ExecShell "open" "$WINDIR\explorer.exe" '$\"$INSTDIR\LTAC.exe$\"'
+FunctionEnd
+
+Function .onInstSuccess
+  ${If} ${Silent}
+    ${GetParameters} $0
+    ClearErrors
+    ${GetOptions} $0 "/R" $1
+    ${IfNot} ${Errors}
+      Call StartDesktop
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Section "LTAC"
+  SetOutPath "$INSTDIR"
+  File "..\tools\Manage-Service.ps1"
+  !insertmacro Service Stop
+  ClearErrors
+  File "..\src-tauri\target\release\LTAC.exe"
+  File "..\target\release\ltac-service.exe"
+  File "/oname=ltac-cli.exe" "..\target\release\ltac.exe"
+  File "/oname=LTAC.ico" "..\resources\icons\app\icon.ico"
+  File "/oname=Pretendard-OFL.txt" "..\resources\public\fonts\pretendard\OFL.txt"
+  File "/oname=GPUI-Renderer-LICENSE.txt" "..\src-tauri\vendor\gpui_renderer_d3d11\LICENSE-APACHE"
+  ${If} ${Errors}
+    SetErrorLevel 1
+    Abort "LTAC files could not be installed."
+  ${EndIf}
+  Delete "$INSTDIR\ltac-desktop.exe"
+  !insertmacro Service Install
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  WriteRegStr HKLM "${LOCATION}" "" "$INSTDIR"
+  WriteRegStr HKLM "${ARP}" "DisplayName" "LTAC"
+  WriteRegStr HKLM "${ARP}" "Publisher" "LTAC"
+  WriteRegStr HKLM "${ARP}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKLM "${ARP}" "DisplayIcon" "$INSTDIR\LTAC.exe"
+  WriteRegStr HKLM "${ARP}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKLM "${ARP}" "MainBinaryName" "LTAC.exe"
+  WriteRegStr HKLM "${ARP}" "UninstallString" '$\"$INSTDIR\uninstall.exe$\"'
+  WriteRegDWORD HKLM "${ARP}" "NoModify" 1
+  WriteRegDWORD HKLM "${ARP}" "NoRepair" 1
+  CreateShortCut "$SMPROGRAMS\LTAC.lnk" "$INSTDIR\LTAC.exe"
+  CreateShortCut "$DESKTOP\LTAC.lnk" "$INSTDIR\LTAC.exe"
+SectionEnd
+
+Function un.onInit
+  SetRegView 64
+  SetShellVarContext all
+FunctionEnd
+
+Section "Uninstall"
+  !insertmacro Service Remove
+  Delete "$INSTDIR\LTAC.exe"
+  Delete "$INSTDIR\ltac-service.exe"
+  Delete "$INSTDIR\ltac-cli.exe"
+  Delete "$INSTDIR\LTAC.ico"
+  Delete "$INSTDIR\Pretendard-OFL.txt"
+  Delete "$INSTDIR\GPUI-Renderer-LICENSE.txt"
+  Delete "$INSTDIR\Manage-Service.ps1"
+  Delete "$INSTDIR\uninstall.exe"
+  Delete "$SMPROGRAMS\LTAC.lnk"
+  Delete "$DESKTOP\LTAC.lnk"
+  DeleteRegKey HKLM "${ARP}"
+  DeleteRegKey HKLM "${LOCATION}"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LTAC"
+  RMDir "$INSTDIR"
+SectionEnd

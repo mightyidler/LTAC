@@ -11,7 +11,7 @@ fn wol_packet_matches_network_format() {
     let packet = magic_packet(mac);
     assert_eq!(packet.len(), 102);
     assert_eq!(&packet[..6], &[0xff; 6]);
-    for repeat in packet[6..].chunks_exact(6) {
+    for repeat in packet[6..].as_chunks::<6>().0 {
         assert_eq!(repeat, &[0x44, 0x27, 0x45, 0x51, 0x7e, 0x9a]);
     }
     assert_eq!("44-27-45-51-7e-9a".parse::<MacAddress>().unwrap(), mac);

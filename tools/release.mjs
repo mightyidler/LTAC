@@ -24,7 +24,7 @@ if (git('tag', '--list', `v${version}`)) throw new Error(`v${version} already ex
 // Re-read after fast-forwarding; the remote may already contain a newer release.
 if (JSON.parse(read('package.json')).version !== current) throw new Error('Remote version changed. Run the command again with the next version.');
 
-const paths = ['package.json', 'package-lock.json', 'src-tauri/tauri.conf.json', 'Cargo.toml', 'src-tauri/Cargo.toml', 'Cargo.lock', 'src-tauri/Cargo.lock'];
+const paths = ['package.json', 'package-lock.json', 'installer/release.json', 'Cargo.toml', 'src-tauri/Cargo.toml', 'Cargo.lock', 'src-tauri/Cargo.lock'];
 const originals = new Map(paths.map(path => [path, read(path)]));
 for (const path of paths) {
   let content = read(path);

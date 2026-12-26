@@ -47,23 +47,23 @@ impl Environment {
 }
 
 #[derive(Default)]
-struct InputMonitor {
-    enabled: Option<bool>,
-    wake_pending: bool,
+struct IdleClock {
+    since: Option<u64>,
 }
-impl InputMonitor {
-    fn tracking(&self, policy: Policy, allow_auto: bool, toggled: bool) -> bool {
-        policy.enabled
-            && policy.allowed
-            && (allow_auto || self.wake_pending || (toggled && policy.shortcut_enabled))
-    }
 
-    fn observe(&mut self, signal: Signal) {
-        match signal {
-            Signal::Idle | Signal::Toggle => self.wake_pending = true,
-            Signal::Active | Signal::Disabled => self.wake_pending = false,
-            Signal::Inhibited => {}
+impl IdleClock {
+    // Start a new idle interval after startup, resume, media or a settings change.
+    fn read(&mut self, allowed: bool, now: u64, system_ms: Option<u32>) -> Option<(u32, u32)> {
+        if !allowed || system_ms.is_none() {
+            self.since = None;
+            return None;
         }
+        let elapsed = now.saturating_sub(*self.since.get_or_insert(now));
+        let idle = system_ms?.min(elapsed.min(u64::from(u32::MAX)) as u32);
+        // Last-input timestamps can go backwards. Preserve the newest activity
+        // already observed so a stale timestamp cannot trigger an early timeout.
+        self.since = Some(now - u64::from(idle));
+        Some(((now as u32).wrapping_sub(idle), idle))
     }
 }
 
@@ -101,8 +101,8 @@ fn system_idle_ms() -> Option<u32> {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
     };
-    // SendInput also updates this value. Read it only as diagnostic evidence
-    // on a state edge; never use it to reset the device-activity clock.
+    // SendInput also updates this clock. It can veto automatic entry but
+    // must never wake the panel or act as a physical shortcut.
     unsafe { (GetLastInputInfo(&mut info) != 0).then(|| GetTickCount().wrapping_sub(info.dwTime)) }
 }
 
@@ -152,70 +152,98 @@ async fn send(state: &Desktop, signal: Signal) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn start(app: tauri::AppHandle, mut toggles: tokio::sync::mpsc::Receiver<()>) {
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<Desktop>();
+// Copy only the four policy fields on the idle timer. Never clone the TV lists here.
+fn current_policy(state: &Desktop) -> Option<Policy> {
+    let s = state.view.read().ok()?;
+    Some(Policy {
+        enabled: s.screen_enabled && s.configured,
+        allowed: state.screen_allowed.load(Ordering::Acquire) && !ltac::lifecycle::is_ending(),
+        shortcut_enabled: s.screen_shortcut_enabled,
+        timeout_seconds: s.screen_timeout_seconds,
+    })
+}
+
+pub(super) fn start(app: Backend, mut toggles: tokio::sync::mpsc::Receiver<()>) {
+    tokio::spawn(async move {
+        let state = app.state();
         let mut sampler = Sampler::default();
-        let clock = std::time::Instant::now();
         let mut observed_epoch = u64::MAX;
-        let mut input_monitor = InputMonitor::default();
+        let mut idle_clock = IdleClock::default();
+        let mut tracking = false;
         loop {
-            let snapshot = match read(&state) {
-                Ok(s) => s,
-                Err(_) => return,
+            let Some(before) = current_policy(&state) else {
+                return;
             };
-            let enabled = snapshot.screen_enabled
-                && snapshot.configured
-                && state.screen_allowed.load(Ordering::Acquire)
-                && !ltac::lifecycle::is_ending();
+            let enabled = before.enabled && before.allowed;
             let toggled = tokio::select! {
                 biased;
                 value = toggles.recv() => { if value.is_none() { return; } true },
                 _ = state.screen_changed.notified() => false,
                 _ = async { if enabled { tokio::time::sleep(Duration::from_millis(500)).await; } else { std::future::pending::<()>().await; } } => false,
             };
-            let snapshot = match read(&state) {
-                Ok(s) => s,
-                Err(_) => return,
+            let Some(policy) = current_policy(&state) else {
+                return;
             };
             let epoch = state.screen_epoch.load(Ordering::Acquire);
             if observed_epoch != epoch {
                 sampler.reset();
                 observed_epoch = epoch;
+                idle_clock.since = None;
             }
-            let policy = Policy {
-                enabled: snapshot.screen_enabled && snapshot.configured,
-                allowed: state.screen_allowed.load(Ordering::Acquire)
-                    && !ltac::lifecycle::is_ending(),
-                shortcut_enabled: snapshot.screen_shortcut_enabled,
-                timeout_seconds: snapshot.screen_timeout_seconds,
-            };
             let environment = environment();
             let allow_auto = environment.allow_auto();
-            let tracking = input_monitor.tracking(policy, allow_auto, toggled);
-            if input_monitor.enabled != Some(tracking) {
-                input_monitor.enabled = Some(tracking);
-                if let Err(error) = state.screen_hotkey.set_input_enabled(tracking) {
-                    let _ = state
-                        .journal
-                        .clone()
-                        .record("panel_input_failed", json!({"error":error.to_string()}));
-                    update(&state.view, &app, |s| {
-                        s.error = Some(
-                            "화면 보호 입력 감지를 시작하지 못했어요. LTAC를 다시 실행해주세요."
-                                .into(),
-                        );
-                    });
-                }
+            let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+            let system_ms = system_idle_ms();
+            let enabled = policy.enabled && policy.allowed;
+            let idle = idle_clock.read(enabled && allow_auto, now, system_ms);
+            // While the panel may be off only a real device event can restore it.
+            // Never turn missing input data into a Disabled ownership boundary.
+            let timeout = policy.timeout_seconds.saturating_mul(1000);
+            let device = if tracking {
+                // A toggle can also turn the panel back on. Allow another idle
+                // episode only after a full system-idle interval, never merely
+                // because the last Raw Input packet has aged.
+                state
+                    .screen_hotkey
+                    .input_idle()
+                    .filter(|(_, age)| *age < timeout)
+                    .or_else(|| idle.filter(|(_, age)| *age >= timeout))
+            } else {
+                idle
+            };
+            if enabled && !toggled && device.is_none() && (tracking || allow_auto) {
+                continue;
             }
-            let device = state.screen_hotkey.input_idle();
-            let sample = sample(policy, allow_auto, device);
-            let Some(signal) =
-                sampler.update(policy, sample, toggled, clock.elapsed().as_millis() as u64)
-            else {
+            let input = sample(policy, allow_auto, device);
+            let Some(signal) = sampler.update(policy, input, toggled, now) else {
                 continue;
             };
-            input_monitor.observe(signal);
+            let need_wake = matches!(signal, Signal::Idle | Signal::Toggle);
+            if tracking != need_wake && signal != Signal::Inhibited {
+                match state.screen_hotkey.set_input_enabled(need_wake) {
+                    Ok(()) => tracking = need_wake,
+                    Err(error) => {
+                        let _ = state
+                            .journal
+                            .clone()
+                            .record("panel_input_failed", json!({"error":error}));
+                        update(&state.view, &app, |s| {
+                            s.error = Some(
+                                "화면 보호 입력 감지를 시작하지 못했어요. LTAC를 다시 실행해주세요."
+                                    .into(),
+                            );
+                        });
+                        if signal == Signal::Idle {
+                            idle_clock.since = None;
+                            sampler.reset();
+                            continue;
+                        }
+                    }
+                }
+            }
+            if need_wake {
+                idle_clock.since = None;
+            }
             // Edges only: enough evidence to explain a missed timeout without
             // polling the TV or retaining input content/window titles.
             let _ = state.journal.clone().record(
@@ -225,7 +253,7 @@ pub(super) fn start(app: tauri::AppHandle, mut toggles: tokio::sync::mpsc::Recei
                     "timeout_seconds": policy.timeout_seconds,
                     "allowed": policy.allowed,
                     "device_idle_ms": device.map(|(_,idle_ms)| idle_ms),
-                    "system_idle_ms": system_idle_ms(),
+                    "system_idle_ms": system_ms,
                     "allow_auto": allow_auto,
                     "input_tracking": tracking,
                     "notification_state": environment.notification_state,
@@ -256,15 +284,14 @@ pub(super) fn start(app: tauri::AppHandle, mut toggles: tokio::sync::mpsc::Recei
     });
 }
 
-#[tauri::command]
 pub(super) async fn set_screen_protection(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     enabled: bool,
     timeout_seconds: u32,
     shortcut_enabled: bool,
     shortcut: Option<String>,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -336,45 +363,55 @@ pub(super) async fn set_screen_protection(
     }
     state.screen_epoch.fetch_add(1, Ordering::AcqRel);
     state.screen_changed.notify_one();
-    read(&state)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn media_pauses_tracking_but_preserves_input_wake_after_panel_entry() {
+    fn system_activity_and_inhibition_restart_the_idle_delay() {
+        let mut clock = IdleClock::default();
+        assert_eq!(clock.read(true, 0, Some(90_000)), Some((0, 0)));
+        assert_eq!(clock.read(true, 30_437, Some(31)), Some((30_406, 31)));
+        assert_eq!(clock.read(true, 30_937, Some(90_000)), Some((30_406, 531)));
+        assert_eq!(clock.read(false, 60_437, Some(30_031)), None);
+        assert_eq!(clock.read(true, 90_000, Some(60_000)), Some((90_000, 0)));
+        assert_eq!(
+            clock.read(true, 120_000, Some(90_000)),
+            Some((90_000, 30_000))
+        );
+        assert_eq!(clock.read(true, 121_000, None), None);
+        assert_eq!(clock.read(true, 122_000, Some(92_000)), Some((122_000, 0)));
+    }
+
+    #[test]
+    fn fullscreen_allows_manual_toggle_and_physical_wake_without_auto_entry() {
         let policy = Policy {
             enabled: true,
             allowed: true,
             shortcut_enabled: true,
-            timeout_seconds: 60,
+            timeout_seconds: 30,
         };
-        let mut input = InputMonitor::default();
-        assert!(input.tracking(policy, true, false));
-        assert!(!input.tracking(policy, false, false));
-        assert!(input.tracking(policy, false, true));
-        input.observe(Signal::Idle);
-        input.observe(Signal::Inhibited);
-        assert!(input.tracking(policy, false, false));
-        input.observe(Signal::Active);
-        assert!(!input.tracking(policy, false, false));
-        input.observe(Signal::Toggle);
-        assert!(input.tracking(policy, false, false));
-        input.observe(Signal::Disabled);
-        assert!(!input.tracking(policy, false, false));
-        for blocked in [
-            Policy {
-                enabled: false,
-                ..policy
-            },
-            Policy {
-                allowed: false,
-                ..policy
-            },
-        ] {
-            assert!(!input.tracking(blocked, true, true));
-        }
+        let mut sampler = Sampler::default();
+        let paused = sample(policy, false, None);
+        assert_eq!(
+            sampler.update(policy, paused, false, 0),
+            Some(Signal::Inhibited)
+        );
+        assert_eq!(
+            sampler.update(policy, paused, true, 500),
+            Some(Signal::Toggle)
+        );
+        let mouse = sample(policy, false, Some((1100, 400)));
+        assert_eq!(
+            sampler.update(policy, mouse, false, 1500),
+            Some(Signal::Active)
+        );
+        assert_eq!(
+            sampler.update(policy, paused, false, 32_000),
+            Some(Signal::Inhibited)
+        );
     }
 
     #[test]

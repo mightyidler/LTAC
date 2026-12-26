@@ -1,164 +1,223 @@
-//! Physical activity only. Runs on the existing screen-hotkey message thread;
-//! callbacks retain only a timestamp and always pass input to the next hook.
-use anyhow::{Context, Result, ensure};
+//! Raw Input on the tray hotkey thread. No hooks, capture or legacy-input suppression.
 use std::{
-    cell::RefCell,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    ptr::null_mut,
+    sync::atomic::{AtomicU64, Ordering},
 };
 use windows_sys::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
-    System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
-    UI::WindowsAndMessaging::*,
+    Foundation::HWND,
+    System::SystemInformation::GetTickCount64,
+    UI::{
+        Input::{KeyboardAndMouse::GetAsyncKeyState, *},
+        WindowsAndMessaging::*,
+    },
 };
-
-thread_local! {
-    static ACTIVITY: RefCell<Option<Arc<Activity>>> = const { RefCell::new(None) };
+#[derive(Clone, Copy, Default)]
+struct Scroll {
+    down: bool,
+    last: Option<u32>,
 }
 
-pub struct Activity {
-    last: AtomicU64,
-    registered: AtomicBool,
+impl Scroll {
+    fn press(&mut self, down: bool, modified: bool, now: u32) -> bool {
+        let held = std::mem::replace(&mut self.down, down);
+        if !down || held || modified {
+            return false;
+        }
+        // Some devices emit whole down/up bursts. Require a quiet interval
+        // after the last down, including rejected duplicates.
+        self.last
+            .replace(now)
+            .is_none_or(|last| now.wrapping_sub(last) >= 250)
+    }
 }
+
+#[derive(Default)]
+pub struct Activity(AtomicU64);
 
 impl Activity {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            last: AtomicU64::new(unsafe { GetTickCount64() }),
-            registered: AtomicBool::new(false),
-        })
-    }
-
-    pub fn registered(&self) -> bool {
-        self.registered.load(Ordering::Acquire)
-    }
-
     pub fn sample(&self) -> Option<(u32, u32)> {
-        self.registered().then(|| {
-            let last = self.last.load(Ordering::Relaxed);
-            (last as u32, elapsed(last, unsafe { GetTickCount64() }))
+        let tick = self.0.load(Ordering::Acquire);
+        (tick != 0).then(|| {
+            let elapsed = unsafe { GetTickCount64() }.saturating_sub(tick);
+            (tick as u32, elapsed.min(u64::from(u32::MAX)) as u32)
         })
     }
-
-    /// Must be installed and dropped on the same responsive message thread.
-    pub fn register(self: &Arc<Self>) -> Result<Registration> {
-        ensure!(
-            ACTIVITY.with(|slot| slot.borrow().is_none()),
-            "Input already registered on this thread"
-        );
-        ACTIVITY.with(|slot| *slot.borrow_mut() = Some(self.clone()));
-        let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
-        let mut registration = Registration {
-            activity: self.clone(),
-            keyboard: std::ptr::null_mut(),
-            mouse: std::ptr::null_mut(),
-        };
-        registration.keyboard =
-            unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), instance, 0) };
-        if registration.keyboard.is_null() {
-            return Err(std::io::Error::last_os_error())
-                .context("Register physical keyboard activity");
-        }
-        registration.mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), instance, 0) };
-        if registration.mouse.is_null() {
-            return Err(std::io::Error::last_os_error())
-                .context("Register physical mouse activity");
-        }
-        self.last
-            .store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-        self.registered.store(true, Ordering::Release);
-        Ok(registration)
-    }
 }
 
-fn elapsed(last: u64, now: u64) -> u32 {
-    now.saturating_sub(last).min(u64::from(u32::MAX)) as u32
-}
-
-fn record(flags: u32, injected: u32) {
-    if flags & injected != 0 {
-        return;
-    }
-    ACTIVITY.with(|slot| {
-        if let Ok(slot) = slot.try_borrow()
-            && let Some(activity) = slot.as_ref()
-            && activity.registered()
-        {
-            activity
-                .last
-                .store(unsafe { GetTickCount64() }, Ordering::Relaxed);
-        }
-    });
-}
-
-unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && lparam != 0 {
-        let flags = unsafe { (*(lparam as *const KBDLLHOOKSTRUCT)).flags };
-        record(flags, LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED);
-    }
-    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
-}
-
-unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && lparam != 0 {
-        let flags = unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).flags };
-        record(flags, LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED);
-    }
-    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
-}
-
+#[derive(Default)]
 pub struct Registration {
-    activity: Arc<Activity>,
-    keyboard: HHOOK,
-    mouse: HHOOK,
+    window: HWND,
+    scroll: Scroll,
+    shortcut: bool,
+    wake: bool,
 }
+
+impl Registration {
+    pub fn shortcut(&mut self, enabled: bool) -> std::io::Result<()> {
+        if self.shortcut != enabled {
+            if !self.wake {
+                self.device(6, enabled)?;
+            }
+            self.scroll = Scroll::default();
+            self.shortcut = enabled;
+        }
+        Ok(())
+    }
+
+    pub fn wake(&mut self, enabled: bool, activity: &Activity) -> std::io::Result<()> {
+        if enabled != self.wake {
+            if !self.shortcut {
+                self.device(6, enabled)?;
+            }
+            if let Err(error) = self.device(2, enabled) {
+                if !self.shortcut {
+                    let _ = self.device(6, !enabled);
+                }
+                return Err(error);
+            }
+            self.wake = enabled;
+            activity.0.store(0, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn device(&mut self, usage: u16, enabled: bool) -> std::io::Result<()> {
+        if self.window.is_null() {
+            self.window = unsafe {
+                CreateWindowExW(
+                    0,
+                    windows_sys::w!("STATIC"),
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            };
+            if self.window.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: usage,
+            dwFlags: if enabled {
+                RIDEV_INPUTSINK
+            } else {
+                RIDEV_REMOVE
+            },
+            hwndTarget: if enabled { self.window } else { null_mut() },
+        };
+        if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn receive(&mut self, msg: &MSG, activity: &Activity) -> bool {
+        if msg.hwnd != self.window || msg.message != WM_INPUT {
+            return false;
+        }
+        let mut raw = RAWINPUT::default();
+        let mut bytes = size_of::<RAWINPUT>() as u32;
+        let read = unsafe {
+            GetRawInputData(
+                msg.lParam as HRAWINPUT,
+                RID_INPUT,
+                (&mut raw as *mut RAWINPUT).cast(),
+                &mut bytes,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if read == u32::MAX || raw.header.hDevice.is_null() {
+            return false;
+        }
+        match raw.header.dwType {
+            RIM_TYPEKEYBOARD => {
+                let key = unsafe { raw.data.keyboard };
+                let down = matches!(key.Message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if self.shortcut && key.VKey == 0x91 {
+                    let modified = [0x10, 0x11, 0x12, 0x5b, 0x5c]
+                        .into_iter()
+                        .any(|key| unsafe { GetAsyncKeyState(key) < 0 });
+                    return self.scroll.press(down, modified, msg.time);
+                }
+                if !down || key.VKey == 255 {
+                    return false;
+                }
+            }
+            RIM_TYPEMOUSE => {
+                let mouse = unsafe { raw.data.mouse };
+                if mouse.lLastX == 0
+                    && mouse.lLastY == 0
+                    && unsafe { mouse.Anonymous.ulButtons } == 0
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        if self.wake {
+            activity
+                .0
+                .store(unsafe { GetTickCount64() }, Ordering::Release);
+        }
+        false
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.activity.registered.store(false, Ordering::Release);
-        unsafe {
-            if !self.keyboard.is_null() {
-                UnhookWindowsHookEx(self.keyboard);
-            }
-            if !self.mouse.is_null() {
-                UnhookWindowsHookEx(self.mouse);
-            }
+        if self.wake {
+            let _ = self.device(2, false);
         }
-        ACTIVITY.with(|slot| slot.borrow_mut().take());
+        if self.shortcut || self.wake {
+            let _ = self.device(6, false);
+        }
+        if !self.window.is_null() {
+            unsafe { DestroyWindow(self.window) };
+        }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn injected_input_is_ignored_and_hardware_advances_the_clock() {
-        let activity = Activity::new();
-        ACTIVITY.with(|slot| *slot.borrow_mut() = Some(activity.clone()));
-        activity.registered.store(true, Ordering::Release);
-        for mask in [
-            LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
-            LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
-        ] {
-            activity.last.store(1, Ordering::Relaxed);
-            for flag in [mask, mask & mask.wrapping_neg(), mask & (mask - 1)] {
-                record(flag, mask);
-                assert_eq!(activity.sample().unwrap().0, 1);
-            }
-            record(0, mask);
-            assert_ne!(activity.sample().unwrap().0, 1);
-        }
-        ACTIVITY.with(|slot| slot.borrow_mut().take());
+    fn keyboard_shortcut_survives_wake_registration_and_removal() {
+        let mut raw = Registration::default();
+        let activity = Activity::default();
+        raw.shortcut(true).unwrap();
+        assert!(!raw.window.is_null());
+        assert!(!raw.wake);
+        raw.wake(true, &activity).unwrap();
+        assert!(activity.sample().is_none());
+        activity.0.store(1, Ordering::Release);
+        raw.wake(false, &activity).unwrap();
+        assert!(activity.sample().is_none());
+        assert!(raw.shortcut);
+        raw.shortcut(false).unwrap();
+        raw.wake(true, &activity).unwrap();
+        raw.wake(false, &activity).unwrap();
     }
+
     #[test]
-    fn clock_handles_long_uptime_and_unregistered_input_is_unavailable() {
-        assert_eq!(
-            elapsed(u64::from(u32::MAX) - 10, u64::from(u32::MAX) + 20),
-            30
-        );
-        assert_eq!(elapsed(100, 99), 0);
-        assert_eq!(elapsed(0, u64::MAX), u32::MAX);
-        assert!(Activity::new().sample().is_none());
+    fn scroll_requires_a_fresh_unmodified_press() {
+        let mut scroll = Scroll::default();
+        assert!(scroll.press(true, false, 0));
+        for time in [1, 3, 147, 291, 435] {
+            assert!(!scroll.press(false, false, time));
+            assert!(!scroll.press(true, false, time));
+        }
+        assert!(!scroll.press(true, false, 900));
+        assert!(!scroll.press(false, false, 901));
+        assert!(!scroll.press(true, true, 950));
+        assert!(!scroll.press(true, false, 960));
+        assert!(!scroll.press(false, false, 970));
+        assert!(scroll.press(true, false, 1000));
     }
 }

@@ -4,6 +4,10 @@
 
 LG webOS TV의 전원을 PC와 함께 제어하는 Windows 앱입니다.
 
+현재 소스의 데스크톱 화면은 Rust와 GPUI로 구현했습니다. 로그인 시 트레이에서
+동기화를 시작하고, 사용자가 창을 처음 열 때 그래픽을 초기화합니다.
+아래 영상은 이전 버전의 연결 과정을 보여줍니다.
+
 <p align="center">
   <img src="docs/media/ltac-demo.gif" alt="TV 검색부터 연결 승인, 설정 화면까지의 LTAC 사용 과정" width="560">
 </p>

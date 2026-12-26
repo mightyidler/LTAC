@@ -25,7 +25,7 @@ jobs:
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: '1.95.0'
+          toolchain: '1.101.0'
           components: rustfmt, clippy
       - uses: actions/cache/restore@v4
         id: rust-cache
@@ -38,7 +38,7 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
       - run: npm ci
-      - run: npm run verify:ui
+      - run: npm run check:repository
       - run: node tools/check-repository.mjs --history
       - name: Verify matching versions and tag
         shell: pwsh
@@ -63,32 +63,18 @@ jobs:
             target
             src-tauri/target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+      - name: Install NSIS compiler
+        run: choco install nsis --yes --no-progress
       - name: Build and sign installer including power service
-        uses: tauri-apps/tauri-action@v0
+        run: npm run desktop:release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: ${{ github.ref_name }}
-          # The existing tag fixes the source commit. Use the default branch for
-          # release creation so older workflow files do not require Workflows:write.
-          releaseCommitish: ${{ github.event.repository.default_branch }}
-          releaseName: 'LTAC ${{ github.ref_name }}'
-          releaseBody: |
-            Windows x64용 LG webOS TV 자동 전원 제어.
-
-            데스크톱 앱·CLI·Windows 전원 서비스와 서명된 앱 내 업데이트를 포함합니다.
-            실제 TV 전원·PC 절전·재부팅·종료 통합 시험은 자동 검증에 포함되지 않습니다.
-          releaseDraft: true
-          prerelease: false
-          includeUpdaterJson: false
-          args: --bundles nsis
+          LTAC_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          LTAC_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - name: Verify packaged resources and generate manifest
         shell: pwsh
         run: |
-          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $installer = Get-Item "src-tauri/target/release/bundle/nsis/LTAC_${version}_x64-setup.exe"
+          $version = (Get-Content installer/release.json -Raw | ConvertFrom-Json).version
+          $installer = Get-Item "local/release/LTAC_${version}_x64-setup.exe"
           if (-not $installer) { throw 'Installer missing' }
           node tools/check-release.mjs --package
           node tools/verify-update.mjs $installer.FullName
@@ -96,12 +82,23 @@ jobs:
       - name: Verify actual installer and first-run desktop lifecycle
         shell: pwsh
         run: |
-          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          $installer = Get-Item "src-tauri/target/release/bundle/nsis/LTAC_${version}_x64-setup.exe"
+          $version = (Get-Content installer/release.json -Raw | ConvertFrom-Json).version
+          $installer = Get-Item "local/release/LTAC_${version}_x64-setup.exe"
           powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/check-installer.ps1 -Installer $installer.FullName
           if ($LASTEXITCODE -ne 0) { throw 'Installer lifecycle regression failed' }
-      - name: Upload update manifest to the verified release
-        run: gh release upload "$env:GITHUB_REF_NAME" local/release/update.json --clobber
+      - name: Upload verified installer, signature and update manifest
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $installer = "local/release/LTAC_${version}_x64-setup.exe"
+          $draft = gh release view "$env:GITHUB_REF_NAME" --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$env:GITHUB_REF_NAME" --verify-tag --draft --title "LTAC $env:GITHUB_REF_NAME" --notes "Windows x64용 LG webOS TV 자동 전원 제어. GPUI 데스크톱 앱, CLI, 전원 서비스와 서명된 업데이트를 포함합니다."
+            if ($LASTEXITCODE -ne 0) { throw "Cannot create release draft" }
+          } elseif ($draft -ne 'true') {
+            throw "Release is already public"
+          }
+          gh release upload "$env:GITHUB_REF_NAME" $installer "$installer.sig" local/release/update.json --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish verified release

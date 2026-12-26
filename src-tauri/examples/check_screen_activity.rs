@@ -80,7 +80,7 @@ async fn main() -> Result<()> {
     let tracking = !args.iter().any(|arg| arg == "--baseline");
     let inject = args.iter().any(|arg| arg == "--inject");
     let trace = args.iter().any(|arg| arg == "--trace");
-    let activity = screen_input::Activity::new();
+    let activity = std::sync::Arc::new(screen_input::Activity::default());
     let input = activity.clone();
     let (ready, started) = std::sync::mpsc::sync_channel(1);
     let thread = std::thread::spawn(move || -> Result<()> {
@@ -88,7 +88,9 @@ async fn main() -> Result<()> {
         unsafe {
             PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
         }
-        let _registration = tracking.then(|| input.register()).transpose()?;
+        let mut registration = screen_input::Registration::default();
+        registration.shortcut(false)?;
+        registration.wake(tracking, &input)?;
         let _trace = if trace {
             let instance = unsafe { GetModuleHandleW(std::ptr::null()) };
             let hooks = TraceHooks(unsafe {
@@ -106,7 +108,9 @@ async fn main() -> Result<()> {
             None
         };
         let _ = ready.send(unsafe { GetCurrentThreadId() });
-        while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {}
+        while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
+            registration.receive(&message, &input);
+        }
         Ok(())
     });
     let thread_id = started.recv()?;

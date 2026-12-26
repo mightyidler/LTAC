@@ -1,93 +1,171 @@
-use serde::Serialize;
-use std::{fs, path::PathBuf, time::Duration};
-use tauri::{Manager, State, ipc::Channel};
-use tauri_plugin_updater::UpdaterExt;
-use tokio::sync::Mutex;
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use minisign_verify::{PublicKey, Signature};
+use semver::Version;
+use serde::Deserialize;
+use std::{fs, io::Write, path::PathBuf, time::Duration};
 
-#[derive(Default)]
-pub struct UpdateLock(Mutex<()>);
-
-impl UpdateLock {
-    pub(crate) fn try_lock(
-        &self,
-    ) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
-        self.0.try_lock()
-    }
-}
-
-#[derive(Serialize)]
-pub struct UpdateStatus {
+#[derive(Deserialize)]
+struct Release {
     version: String,
-    completed: bool,
+    platforms: Platforms,
+}
+#[derive(Deserialize)]
+struct Platforms {
+    #[serde(rename = "windows-x86_64")]
+    windows: Artifact,
+}
+#[derive(Deserialize)]
+struct Artifact {
+    url: String,
+    signature: String,
 }
 
-#[derive(Serialize)]
-pub struct UpdateResult {
-    status: &'static str,
-    version: String,
+fn decode(text: &str) -> Result<String> {
+    Ok(String::from_utf8(STANDARD.decode(text.trim())?)?)
 }
 
-fn pending_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    Ok(app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?
-        .join("update-pending-version"))
+fn config() -> Result<(String, PublicKey)> {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../installer/release.json"))?;
+    let updater = &config["updater"];
+    let url = updater["endpoint"]
+        .as_str()
+        .context("Missing release URL")?;
+    let key = decode(
+        updater["publicKey"]
+            .as_str()
+            .context("Missing release key")?,
+    )?;
+    Ok((url.into(), PublicKey::decode(&key)?))
 }
 
-#[tauri::command]
-pub fn update_status(app: tauri::AppHandle) -> Result<UpdateStatus, String> {
-    let version = app.package_info().version.to_string();
-    let pending = pending_path(&app)?;
-    let completed = fs::read_to_string(&pending).is_ok_and(|target| target.trim() == version);
-    if completed {
-        let _ = fs::remove_file(pending);
-    }
-    Ok(UpdateStatus { version, completed })
+fn artifact(version: &Version) -> String {
+    format!("LTAC_{version}_x64-setup.exe")
 }
 
-#[tauri::command]
-pub async fn check_for_updates_manual(
-    app: tauri::AppHandle,
-    state: State<'_, UpdateLock>,
-    on_progress: Channel<&'static str>,
-) -> Result<UpdateResult, String> {
-    let _guard = state
-        .try_lock()
-        .map_err(|_| "업데이트가 이미 진행 중이에요.".to_owned())?;
-    let updater = app
-        .updater_builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let Some(update) = updater
-        .check()
-        .await
-        .map_err(|_| "업데이트를 확인하지 못했어요. 다시 시도해주세요.".to_owned())?
-    else {
-        return Ok(UpdateResult {
-            status: "latest",
-            version: app.package_info().version.to_string(),
-        });
-    };
-    let _ = on_progress.send("installing");
-    // download verifies the Tauri signature before any installer is launched.
-    let bytes = update
-        .download(|_, _| {}, || {})
-        .await
-        .map_err(|_| "업데이트를 내려받지 못했어요. 다시 시도해주세요.".to_owned())?;
-    let pending = pending_path(&app)?;
-    fs::create_dir_all(pending.parent().expect("Application data directory"))
-        .map_err(|e| e.to_string())?;
-    fs::write(&pending, &update.version).map_err(|e| e.to_string())?;
-    // Windows starts the installer and exits here. Show completion only after
-    // the newly installed version starts and matches the pending version.
-    if update.install(bytes).is_err() {
-        let _ = fs::remove_file(pending);
-        return Err("업데이트를 설치하지 못했어요. 다시 시도해주세요.".into());
-    }
-    Ok(UpdateResult {
-        status: "installed",
-        version: update.version,
+fn pending_version() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Missing local data directory")?)
+            .join("com.ltac.desktop")
+            .join("update-pending-version"),
+    )
+}
+
+pub fn completed_update() -> bool {
+    static COMPLETED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPLETED.get_or_init(|| {
+        pending_version().is_ok_and(|path| {
+            fs::read_to_string(&path)
+                .is_ok_and(|version| version.trim() == env!("CARGO_PKG_VERSION"))
+                && fs::remove_file(path).is_ok()
+        })
     })
+}
+
+pub async fn check(installing: impl FnOnce()) -> Result<bool> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.try_lock().context("Update in progress")?;
+    let (endpoint, key) = config()?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(90))
+        .build()?;
+    let release: Release = client
+        .get(endpoint)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let version = Version::parse(&release.version)?;
+    if version <= Version::parse(env!("CARGO_PKG_VERSION"))? {
+        return Ok(false);
+    }
+    let file = artifact(&version);
+    let target = release.platforms.windows;
+    ensure!(
+        target.url
+            == format!("https://github.com/mightyidler/LTAC/releases/download/v{version}/{file}"),
+        "Invalid update URL"
+    );
+    let signature = Signature::decode(&decode(&target.signature)?)?;
+    installing();
+    let bytes = client
+        .get(target.url)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    key.verify(&bytes, &signature, true)?;
+    ensure!(
+        signature
+            .trusted_comment()
+            .split_whitespace()
+            .any(|part| part == format!("file:{file}")),
+        "Unexpected installer name"
+    );
+    let mut installer = tempfile::Builder::new()
+        .prefix("LTAC-")
+        .suffix(".exe")
+        .tempfile()?;
+    installer.write_all(&bytes)?;
+    let path = installer.into_temp_path();
+    tokio::task::spawn_blocking(move || {
+        let pending = pending_version()?;
+        fs::create_dir_all(
+            pending
+                .parent()
+                .context("Missing update marker directory")?,
+        )?;
+        fs::write(&pending, version.to_string())?;
+        let result = launch(path);
+        if result.is_err() {
+            let _ = fs::remove_file(pending);
+        }
+        result
+    })
+    .await??;
+    Ok(true)
+}
+
+fn launch(path: tempfile::TempPath) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::w,
+    };
+    let executable: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // The per-machine NSIS installer prompts for elevation and relaunches LTAC.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            w!("runas"),
+            executable.as_ptr(),
+            w!("/P /UPDATE /R"),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    ensure!(result as usize > 32, "Could not start installer");
+    path.keep()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn published_format_matches_release_configuration() {
+        let (url, _) = config().unwrap();
+        assert!(url.ends_with("/download/update.json"));
+        let release: Release = serde_json::from_str(include_str!("../../update.json")).unwrap();
+        let sig =
+            Signature::decode(&decode(&release.platforms.windows.signature).unwrap()).unwrap();
+        assert!(
+            sig.trusted_comment()
+                .contains(&artifact(&Version::parse(&release.version).unwrap()))
+        );
+    }
 }

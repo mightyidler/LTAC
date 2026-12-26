@@ -14,6 +14,7 @@ test('release command rolls back failed validation and atomically publishes matc
   try {
     mkdirSync(join(cwd, 'tools'), { recursive: true });
     mkdirSync(join(cwd, 'src-tauri'));
+    mkdirSync(join(cwd, 'installer'));
     execFileSync('git', ['init', '--bare', join(directory, 'remote.git')], { stdio: 'pipe' });
     git('init', '-b', 'main');
     git('config', 'user.name', 'Release test');
@@ -21,7 +22,7 @@ test('release command rolls back failed validation and atomically publishes matc
     copyFileSync(new URL('../tools/release.mjs', import.meta.url), join(cwd, 'tools/release.mjs'));
     write('package.json', JSON.stringify({ name: 'ltac', version: '0.1.6', type: 'module' }));
     write('package-lock.json', JSON.stringify({ version: '0.1.6', packages: { '': { version: '0.1.6' }, dependency: { version: '0.1.6' } } }));
-    write('src-tauri/tauri.conf.json', JSON.stringify({ version: '0.1.6' }));
+    write('installer/release.json', JSON.stringify({ version: '0.1.6' }));
     write('Cargo.toml', '[package]\nname = "ltac"\nversion = "0.1.6"\n');
     write('src-tauri/Cargo.toml', '[package]\nname = "ltac-desktop"\nversion = "0.1.6"\n');
     const lock = ['ltac', 'ltac-desktop', 'dependency'].map(name => `[[package]]\nname = "${name}"\nversion = "0.1.6"\n`).join('\n');
@@ -60,7 +61,7 @@ test('release command rolls back failed validation and atomically publishes matc
     assert.equal(result.status, 0, result.stderr);
     assert.equal(read('feature.txt').trim(), 'local feature');
     assert.equal(JSON.parse(read('update.json')).version, '0.1.6');
-    for (const path of ['package.json', 'package-lock.json', 'src-tauri/tauri.conf.json']) assert.equal(JSON.parse(read(path)).version, '0.1.7');
+    for (const path of ['package.json', 'package-lock.json', 'installer/release.json']) assert.equal(JSON.parse(read(path)).version, '0.1.7');
     assert.equal(JSON.parse(read('package-lock.json')).packages[''].version, '0.1.7');
     assert.equal(JSON.parse(read('package-lock.json')).packages.dependency.version, '0.1.6');
     for (const path of ['Cargo.lock', 'src-tauri/Cargo.lock']) {
@@ -83,9 +84,9 @@ test('manifest generation preserves the legacy endpoint and writes the signed re
   const directory = mkdtempSync(join(tmpdir(), 'ltac-manifest-test-'));
   try {
     mkdirSync(join(directory, 'tools'));
-    mkdirSync(join(directory, 'src-tauri'));
+    mkdirSync(join(directory, 'installer'));
     copyFileSync(new URL('../tools/publish-update.mjs', import.meta.url), join(directory, 'tools/publish-update.mjs'));
-    writeFileSync(join(directory, 'src-tauri/tauri.conf.json'), JSON.stringify({ version: '0.1.7' }));
+    writeFileSync(join(directory, 'installer/release.json'), JSON.stringify({ version: '0.1.7' }));
     const legacy = '{"version":"0.1.6","release_asset_migration":true}\n';
     writeFileSync(join(directory, 'update.json'), legacy);
     const installer = join(directory, 'LTAC_0.1.7_x64-setup.exe');

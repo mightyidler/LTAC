@@ -1,42 +1,61 @@
 # 개발과 검증
 
-Windows에서 Node.js 24 이상, `rust-toolchain.toml`의 Rust 도구 모음,
-Visual Studio C++ 빌드 도구와 WebView2가 필요합니다.
+Windows x64에서 `rust-toolchain.toml`에 지정한 Rust, Visual Studio C++ 빌드 도구,
+Windows SDK의 `fxc.exe`가 필요합니다. SDK 자동 검색이 실패하면 `GPUI_FXC_PATH`에
+컴파일러의 전체 경로를 지정합니다. 앱 실행에는 Node.js와 WebView2가 필요하지 않습니다.
 
 ```powershell
-npm ci
-npm run dev
-npm run desktop
+cargo run --locked --manifest-path src-tauri/Cargo.toml --bin LTAC
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml --bin LTAC
 ```
 
-브라우저 개발용 화면과 모의 응답은 `ui/dev/`에서 관리합니다. 실제 데스크톱은
-Tauri IPC를 사용하며, 배포 빌드에는 개발용 모듈을 포함하지 않습니다.
+`src-tauri/` 경로는 기존 Cargo 명령과의 호환성을 위해 유지합니다.
+`src/view.rs`에서 GPUI 화면을 구성하고 `src/native.rs`에서 Windows 트레이,
+단일 실행, 창 수명과 Tokio 런타임을 관리합니다. 네트워크와 서비스 작업은 Tokio에서
+실행합니다. 화면이 열려 있으면 상태 변경을 GPUI에 알려 최신 상태만 다시 읽습니다.
+로그인 시 `--background`로 실행하면 처음 열기 전까지 Win32 메시지 큐에서 대기합니다.
+창을 닫으면 동기화를 계속하면서 GPUI의 GPU 세션과 화면 갱신 스레드를 해제합니다.
+트레이에서 창을 다시 열면 그래픽을 다시 초기화합니다. 트레이의 종료 메뉴는 앱 전체를 종료합니다.
+
+## 테스트
 
 ```powershell
-npm run check:repository
-npm run lint
-npm test
-npm run test:browser
 cargo test --locked --all-targets
 cargo test --locked --manifest-path src-tauri/Cargo.toml --all-targets
-npm run build
-npm run desktop:build -- -- --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
 
-브라우저 검증은 설치된 Microsoft Edge를 사용하며 실제 TV를 제어하지 않습니다.
-`npm run test:appearance`는 언어·테마·타이포그래피를 추가 검사합니다.
-핵심 Rust 테스트는 전원 제어·입력 보호·설정·IPC를, UI 테스트는 연결 흐름,
-업데이트, 입력, 모션과 표시 상태를 검증합니다. 실제 TV와 PC 전원 동작은
-하드웨어 환경에서 별도로 확인해야 합니다.
+Windows 바탕 화면에서 아래 명령으로 TV나 자동 시작 설정을 건드리지 않고 화면을 확인합니다.
+
+```powershell
+cargo test --locked --manifest-path src-tauri/Cargo.toml --bin LTAC render_native_pages -- --ignored --nocapture
+cargo run --locked --manifest-path src-tauri/Cargo.toml --example check_native_frame
+```
+
+첫 명령은 모의 데이터로 화면을 열고, 마우스 휠과 픽셀 단위 스크롤 및 창 재열기를
+확인합니다. 창을 닫기 전과 GPU 세션 해제 후의 작업 집합 및 전용 커밋도 출력합니다.
+전체 앱 시작이나 첫 프레임 표시까지의 시간은 따로 측정해야 합니다. 성능 비교에는 같은 PC에서
+동일한 등록 기기와 서비스 설정을 사용하고 릴리스 빌드 기준으로 로그인 직후, 창 표시 중,
+창을 닫은 뒤의 CPU 시간과 전용 메모리를 기록합니다. 이전 버전은 WebView2 자식 프로세스도
+포함합니다. 실제 TV와 PC 전원 동작은 하드웨어 환경에서 별도로 확인합니다.
 
 ## 설치와 업데이트
 
-`npm run desktop:release`는 서비스와 CLI를 빌드한 뒤 NSIS 설치 파일을 만듭니다.
-`src-tauri/windows/hooks.nsh`와 `tools/Manage-Service.ps1`이 서비스 설치·제거를
+Node.js 24 이상과 NSIS 컴파일러를 설치한 뒤 `npm run desktop:release`를 실행합니다.
+`makensis.exe`가 표준 설치 위치나 PATH에 없으면 `LTAC_MAKENSIS`에 전체 경로를 지정합니다.
+스크립트는 서비스와 CLI, GPUI 앱을 빌드하고 `installer/LTAC.nsi`를 직접 컴파일합니다.
+설치 파일은 `local/release/`에 생성합니다. 로컬에서 서명 없이 패키징을 확인하려면
+릴리스 바이너리를 빌드한 뒤 `node tools/build-installer.mjs --unsigned`를 사용합니다.
+기존 웹 화면은 `npm run preview:web`과 `npm run verify:web`에서만 따로 사용합니다.
+
+`installer/LTAC.nsi`와 `tools/Manage-Service.ps1`이 서비스 설치·제거를
 처리합니다. 사용자·서비스 설정과 인증 정보는 저장소 밖의 앱 데이터 폴더에 둡니다.
 
-업데이트 공개 키는 `src-tauri/tauri.conf.json`에 유지합니다. 비밀 키는 저장소
-밖에서 관리하고 CI에는 GitHub Actions Secrets로 전달합니다.
+업데이트 공개 키는 `installer/release.json`에 유지합니다. 비밀 키는 저장소
+밖에서 관리합니다. Rust 서명 도구는 `LTAC_SIGNING_PRIVATE_KEY`와
+`LTAC_SIGNING_PRIVATE_KEY_PASSWORD`를 읽습니다. CI에서는 기존 GitHub Actions 시크릿을
+이 환경 변수에 연결합니다.
 `tools/check-release.mjs --package`와 `tools/verify-update.mjs <설치파일>`로
 패키지 리소스와 서명을 검증할 수 있습니다.
 
@@ -50,7 +69,7 @@ npm run release -- 0.1.7
 ```
 
 버전 번호는 예시입니다. 현재보다 높은 새 번호를 지정하세요. 명령은 원격 main을
-가져와 로컬 미푸시 커밋을 rebase로 통합하고 npm·Cargo·Tauri 버전 7곳을 맞춘 다음 UI·브라우저·Rust
+가져와 로컬 미푸시 커밋을 rebase로 통합하고 npm·Cargo·설치 파일 버전 7곳을 맞춘 다음 GPUI·Rust
 검증을 수행합니다. 통과하면 버전 커밋과 태그를 만들고 main과 태그를 원자적으로
 함께 푸시합니다. 통합 충돌이 생기면 버전 변경·태그 생성 전에 중단합니다.
 검증 실패 시 버전 파일을 원래대로 복구하고 커밋·태그·푸시는 만들지 않습니다.
@@ -58,7 +77,7 @@ npm run release -- 0.1.7
 이미 공개한 버전 태그는 이동하거나 재사용하지 않습니다.
 
 일반 main 푸시는 Actions를 실행하지 않고, 버전 태그는 `Release LTAC` 하나를
-실행합니다. PR과 필요 시 수동 실행으로 별도 검사할 수 있습니다. 릴리스에서도 브라우저 검증을 포함한 전체
+실행합니다. PR과 필요 시 수동 실행으로 별도 검사할 수 있습니다. 릴리스에서도 데스크톱 테스트를 포함한 전체
 검사를 수행하고, 설치 파일·서명·실제 설치 검증이 끝나야 공개합니다.
 로컬 pre-push 훅은 main과 버전 태그를 올리기 전에 UI 검증을 수행합니다.
 새 clone에서는 `npm run setup:hooks`를 한 번 실행해야 합니다.
@@ -78,6 +97,6 @@ manifest를 main에 한 번 기록합니다. 다음 배포 명령이 이 커밋�
 패턴 검사만으로 모든 정보 유출을 탐지할 수 없으므로 공개 자료도 직접 검토합니다.
 
 실기 기록, 설정 백업, 캡처와 임시 산출물은 Git에서 제외되는 `local/`에 둡니다.
-앱 소스는 `src/`, 데스크톱·설치 설정은 `src-tauri/`, UI는 `ui/src/`,
+앱 소스는 `src/`, 데스크톱·설치 설정은 `src-tauri/`, GPUI 화면은 `src-tauri/src/view.rs`,
 아이콘·폰트는 `resources/`, 회귀 테스트는 `tests/`와 `tools/check-*`에 둡니다.
 폰트의 OFL 라이선스는 리소스와 함께 유지합니다.

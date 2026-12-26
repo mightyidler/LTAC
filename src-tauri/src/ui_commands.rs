@@ -1,13 +1,13 @@
 use super::*;
 use std::sync::mpsc;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SavedDevice {
-    id: String,
-    name: String,
-    ip: String,
-    mac: Option<String>,
-    pc_hdmi: Option<u8>,
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) ip: String,
+    pub(super) mac: Option<String>,
+    pub(super) pc_hdmi: Option<u8>,
 }
 
 pub(super) fn configs(path: &Path) -> Result<Vec<Config>> {
@@ -95,7 +95,7 @@ pub(super) fn devices(path: &Path) -> Result<Vec<SavedDevice>> {
         .collect()
 }
 
-pub(super) fn refresh_devices(state: &Desktop, app: &tauri::AppHandle) -> Result<()> {
+pub(super) fn refresh_devices(state: &Desktop, app: &Backend) -> Result<()> {
     let devices = devices(&state.path)?;
     update(&state.view, app, |s| {
         s.configured = !devices.is_empty();
@@ -164,7 +164,7 @@ fn save_device_hdmi(path: &Path, id: &str, port: u8) -> Result<HdmiChange> {
 
 pub(super) async fn publish_hdmi_config(
     state: &Desktop,
-    app: &tauri::AppHandle,
+    app: &Backend,
     automatic: bool,
 ) -> Result<()> {
     if state.service_mode {
@@ -181,13 +181,12 @@ pub(super) async fn publish_hdmi_config(
     Ok(())
 }
 
-#[tauri::command]
 pub(super) async fn set_device_hdmi(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     id: String,
     pc_hdmi: u8,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -219,17 +218,16 @@ pub(super) async fn set_device_hdmi(
         let _ = refresh_devices(&state, &app);
         fail(&state, &app, &format!("HDMI selection: {error:#}"));
     }
-    read(&state)
+    Ok(())
 }
 
-#[tauri::command]
 pub(super) async fn edit_device(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     id: String,
     ip: String,
     mac: Option<String>,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -270,6 +268,7 @@ pub(super) async fn edit_device(
         let active = Config::load(&state.path)?;
         if active.ip == previous_ip {
             config.save(&state.path)?;
+            update(&state.view, &app, |s| apply_config(s, &config));
         }
         refresh_devices(&state, &app)?;
         update(&state.view, &app, |s| s.error = None);
@@ -283,15 +282,14 @@ pub(super) async fn edit_device(
         update(&state.view, &app, |s| s.automatic = false);
         fail(&state, &app, &format!("edit device: {error:#}"));
     }
-    read(&state)
+    Ok(())
 }
 
-#[tauri::command]
 pub(super) async fn remove_device(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     id: String,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -321,6 +319,15 @@ pub(super) async fn remove_device(
         }
         refresh_devices(&state, &app)?;
         update(&state.view, &app, |s| {
+            if let Some(next) = remaining.first() {
+                apply_config(s, next);
+            } else {
+                s.name = "LG webOS TV".into();
+                s.wake_available = false;
+                s.wake_verified = false;
+            }
+            s.checked_at = None;
+            s.power = "unknown".into();
             s.stage = "ready".into();
             s.automatic = automatic;
             s.error = None;
@@ -335,7 +342,7 @@ pub(super) async fn remove_device(
         update(&state.view, &app, |s| s.automatic = false);
         fail(&state, &app, &format!("remove device: {error:#}"));
     }
-    read(&state)
+    Ok(())
 }
 
 enum HotkeyCommand {
@@ -347,17 +354,77 @@ type HotkeyRequest = (
     mpsc::SyncSender<std::result::Result<(), String>>,
 );
 pub(super) struct Hotkey {
+    app: Backend,
+    screen: bool,
+    input: Option<Arc<screen_input::Activity>>,
+    worker: std::sync::Mutex<Option<HotkeyWorker>>,
+}
+
+struct HotkeyWorker {
     sender: mpsc::SyncSender<HotkeyRequest>,
     thread_id: u32,
     thread: Option<std::thread::JoinHandle<()>>,
-    input: Option<Arc<screen_input::Activity>>,
+    shortcut: bool,
+    tracking: bool,
 }
+
 impl Hotkey {
-    pub(super) fn start(app: tauri::AppHandle, screen: bool) -> Self {
+    pub(super) fn start(app: Backend, screen: bool) -> Self {
+        Self {
+            app,
+            screen,
+            input: screen.then(|| Arc::new(screen_input::Activity::default())),
+            worker: Default::default(),
+        }
+    }
+
+    pub(super) fn set(&self, shortcut: Option<String>) -> std::result::Result<(), String> {
+        self.request(HotkeyCommand::Shortcut(shortcut))
+    }
+
+    pub(super) fn input_idle(&self) -> Option<(u32, u32)> {
+        self.input.as_ref()?.sample()
+    }
+
+    pub(super) fn set_input_enabled(&self, enabled: bool) -> std::result::Result<(), String> {
+        if self.input.is_none() {
+            return Err("Input tracker is unavailable".to_owned());
+        }
+        self.request(HotkeyCommand::TrackInput(enabled))
+    }
+
+    fn request(&self, command: HotkeyCommand) -> std::result::Result<(), String> {
+        let (shortcut, enabled) = match &command {
+            HotkeyCommand::Shortcut(value) => (true, value.is_some()),
+            HotkeyCommand::TrackInput(value) => (false, *value),
+        };
+        let mut slot = self.worker.lock().map_err(|error| error.to_string())?;
+        if !enabled && slot.is_none() {
+            return Ok(());
+        }
+        let worker = slot.get_or_insert_with(|| {
+            HotkeyWorker::start(self.app.clone(), self.screen, self.input.clone())
+        });
+        let result = worker.request(command);
+        if result.is_ok() {
+            if shortcut {
+                worker.shortcut = enabled;
+            } else {
+                worker.tracking = enabled;
+            }
+        }
+        if !worker.shortcut && !worker.tracking {
+            // Keep the message queue alive only while it owns a registration.
+            *slot = None;
+        }
+        result
+    }
+}
+
+impl HotkeyWorker {
+    fn start(app: Backend, screen: bool, activity: Option<Arc<screen_input::Activity>>) -> Self {
         let (sender, receiver) = mpsc::sync_channel::<HotkeyRequest>(1);
         let (ready, started) = mpsc::sync_channel(1);
-        let input = screen.then(screen_input::Activity::new);
-        let activity = input.clone();
         let thread = std::thread::spawn(move || {
             use windows_sys::Win32::UI::{
                 Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey},
@@ -371,38 +438,50 @@ impl Hotkey {
                 ready.send(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
             let mut active = false;
             let mut previous: Option<(u32, u32)> = None;
-            let mut input_registration = None;
+
+            let mut raw = screen_input::Registration::default();
             while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
                 if ltac::lifecycle::is_ending() {
                     break;
+                }
+                if message.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT {
+                    if let Some(activity) = &activity
+                        && raw.receive(&message, activity)
+                        && let Some(state) = app.try_state()
+                    {
+                        let _ = state.screen_toggle.try_send(());
+                    }
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageW(&message)
+                    };
+                    continue;
                 }
                 while let Ok((command, reply)) = receiver.try_recv() {
                     let shortcut = match command {
                         HotkeyCommand::Shortcut(shortcut) => shortcut,
                         HotkeyCommand::TrackInput(enabled) => {
-                            let result = if enabled && input_registration.is_none() {
-                                activity
-                                    .as_ref()
-                                    .ok_or_else(|| "Input tracker is unavailable".to_owned())
-                                    .and_then(|activity| {
-                                        activity.register().map_err(|error| format!("{error:#}"))
-                                    })
-                                    .map(|registration| input_registration = Some(registration))
-                            } else {
-                                if !enabled {
-                                    input_registration.take();
-                                }
-                                Ok(())
-                            };
+                            let result = activity
+                                .as_ref()
+                                .ok_or_else(|| "Input tracker is unavailable".to_owned())
+                                .and_then(|activity| {
+                                    raw.wake(enabled, activity).map_err(|e| e.to_string())
+                                });
                             let _ = reply.send(result);
                             continue;
                         }
                     };
+                    // WM_HOTKEY also fires for synthetic lock-state changes.
+                    // Route bare Scroll Lock through Raw Input only.
+                    let use_scroll = screen && shortcut.as_deref() == Some("ScrollLock");
                     let result = shortcut
                         .as_deref()
+                        .filter(|_| !use_scroll)
                         .map(parse_shortcut)
                         .transpose()
                         .and_then(|parsed| {
+                            if use_scroll {
+                                raw.shortcut(true).map_err(|e| e.to_string())?;
+                            }
                             if active {
                                 unsafe {
                                     UnregisterHotKey(std::ptr::null_mut(), 1);
@@ -433,20 +512,35 @@ impl Hotkey {
                                 }
                                 active = true;
                             }
+                            if !use_scroll && let Err(error) = raw.shortcut(false) {
+                                if active {
+                                    unsafe {
+                                        UnregisterHotKey(std::ptr::null_mut(), 1);
+                                    }
+                                    active = false;
+                                }
+                                previous = None;
+                                return Err(error.to_string());
+                            }
                             previous = parsed;
+
                             Ok(())
                         });
                     let _ = reply.send(result);
                 }
                 if message.message == WM_HOTKEY && active {
                     if screen {
-                        let state = app.state::<Desktop>();
+                        let Some(state) = app.try_state() else {
+                            continue;
+                        };
                         let _ = state.screen_toggle.try_send(());
                         continue;
                     }
                     let app = app.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let state = app.state::<Desktop>();
+                    app.runtime.clone().spawn(async move {
+                        let Some(state) = app.try_state() else {
+                            return;
+                        };
                         if let Err(error) = sleep_all(&state, &app).await {
                             fail(&state, &app, &format!("sleep shortcut: {error:#}"));
                         }
@@ -464,26 +558,9 @@ impl Hotkey {
             sender,
             thread_id,
             thread: Some(thread),
-            input,
+            shortcut: false,
+            tracking: false,
         }
-    }
-    pub(super) fn set(&self, shortcut: Option<String>) -> std::result::Result<(), String> {
-        self.request(HotkeyCommand::Shortcut(shortcut))
-    }
-
-    pub(super) fn input_idle(&self) -> Option<(u32, u32)> {
-        self.input.as_ref()?.sample()
-    }
-
-    pub(super) fn set_input_enabled(&self, enabled: bool) -> std::result::Result<(), String> {
-        if self
-            .input
-            .as_ref()
-            .is_some_and(|input| input.registered() == enabled)
-        {
-            return Ok(());
-        }
-        self.request(HotkeyCommand::TrackInput(enabled))
     }
 
     fn request(&self, command: HotkeyCommand) -> std::result::Result<(), String> {
@@ -508,7 +585,7 @@ impl Hotkey {
             .map_err(|_| "단축키 등록 시간이 초과되었어요.")?
     }
 }
-impl Drop for Hotkey {
+impl Drop for HotkeyWorker {
     fn drop(&mut self) {
         if self.thread_id != 0 {
             unsafe {
@@ -525,6 +602,31 @@ impl Drop for Hotkey {
         }
     }
 }
+
+#[test]
+fn idle_hotkey_does_not_keep_a_message_thread() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let screen = Hotkey::start(
+        Backend {
+            runtime: runtime.handle().clone(),
+            desktop: Default::default(),
+            changed: Default::default(),
+        },
+        true,
+    );
+    screen.set(None).unwrap();
+    screen.set_input_enabled(false).unwrap();
+    assert!(screen.worker.lock().unwrap().is_none());
+
+    screen.set_input_enabled(true).unwrap();
+    screen.set(None).unwrap();
+    assert!(screen.worker.lock().unwrap().is_some());
+    screen.set_input_enabled(false).unwrap();
+    assert!(screen.worker.lock().unwrap().is_none());
+}
+
 pub(super) fn parse_shortcut(shortcut: &str) -> std::result::Result<(u32, u32), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
@@ -641,7 +743,7 @@ pub(super) fn take_shortcut_resume(
         && !automatic
 }
 
-async fn sleep_all(state: &Desktop, app: &tauri::AppHandle) -> Result<()> {
+async fn sleep_all(state: &Desktop, app: &Backend) -> Result<()> {
     let _operation = state
         .operation
         .try_lock()
@@ -744,7 +846,7 @@ async fn sleep_with_recovery(
     Ok(())
 }
 
-pub(super) async fn restore_after_sleep(state: &Desktop, app: &tauri::AppHandle) -> Result<()> {
+pub(super) async fn restore_after_sleep(state: &Desktop, app: &Backend) -> Result<()> {
     super::screen::native_event(state, Event::ResumeInteractive);
     if state.service_mode {
         let remote = ltac::service_ipc::request(ltac::service_ipc::Request::On).await?;
@@ -913,12 +1015,11 @@ pub(super) fn refresh_pc_inputs(path: &Path, journal: &Journal) -> Result<bool> 
     Ok(changed)
 }
 
-#[tauri::command]
 pub(super) async fn set_keep_tv_on(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     enabled: bool,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -973,16 +1074,15 @@ pub(super) async fn set_keep_tv_on(
     {
         resume_automatic(&state, &app, previous.automatic).await;
     }
-    read(&state)
+    Ok(())
 }
 
-#[tauri::command]
 pub(super) async fn set_shortcut(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     enabled: bool,
     shortcut: Option<String>,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -1024,7 +1124,7 @@ pub(super) async fn set_shortcut(
         s.shortcut = shortcut;
         s.error = None;
     });
-    read(&state)
+    Ok(())
 }
 
 #[cfg(test)]

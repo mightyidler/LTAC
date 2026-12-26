@@ -13,19 +13,39 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{
-        Arc, RwLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock, RwLock, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{
-    Emitter, Manager, State,
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-};
-use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::Mutex;
+
+#[path = "locale.rs"]
+mod locale;
+#[path = "native.rs"]
+mod native;
+#[path = "panel_ipc.rs"]
+mod panel_ipc;
+#[path = "view.rs"]
+mod view;
+pub use native::run;
+pub(crate) use native::run_settings;
+
+#[derive(Clone)]
+struct Backend {
+    desktop: Arc<OnceLock<Weak<Desktop>>>,
+    runtime: tokio::runtime::Handle,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Backend {
+    fn try_state(&self) -> Option<Arc<Desktop>> {
+        self.desktop.get()?.upgrade()
+    }
+
+    fn state(&self) -> Arc<Desktop> {
+        self.try_state()
+            .expect("desktop runs for the application lifetime")
+    }
+}
 
 #[path = "screen.rs"]
 mod screen;
@@ -34,7 +54,7 @@ mod screen_input;
 #[path = "ui_commands.rs"]
 mod ui;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     configured: bool,
     name: String,
@@ -58,8 +78,9 @@ pub struct Snapshot {
     screen_timeout_seconds: u32,
     screen_shortcut_enabled: bool,
     screen_shortcut: Option<String>,
+    update_status: panel_ipc::UpdateStatus,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Choice {
     id: String,
     name: String,
@@ -111,7 +132,7 @@ pub struct Desktop {
     journal: Journal,
     view: Arc<RwLock<Snapshot>>,
     operation: Mutex<()>,
-    watcher: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     events: RwLock<EventRoute>,
     _source: Option<ltac::windows_events::Source>,
     service_mode: bool,
@@ -143,10 +164,10 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn update(view: &RwLock<Snapshot>, app: &tauri::AppHandle, edit: impl FnOnce(&mut Snapshot)) {
+fn update(view: &RwLock<Snapshot>, app: &Backend, edit: impl FnOnce(&mut Snapshot)) {
     if let Ok(mut snapshot) = view.write() {
         edit(&mut snapshot);
-        let _ = app.emit("ltac-state", snapshot.clone());
+        app.changed.notify_one();
     }
 }
 fn read(state: &Desktop) -> std::result::Result<Snapshot, String> {
@@ -156,7 +177,7 @@ fn read(state: &Desktop) -> std::result::Result<Snapshot, String> {
         .map(|s| s.clone())
         .map_err(|_| "상태를 읽을 수 없습니다.".into())
 }
-fn fail(state: &Desktop, app: &tauri::AppHandle, error: &str) {
+fn fail(state: &Desktop, app: &Backend, error: &str) {
     let _ = state
         .journal
         .clone()
@@ -258,6 +279,7 @@ fn initial_view(
         },
         screen_shortcut_enabled: preferences.screen_shortcut_enabled,
         screen_shortcut: preferences.screen_shortcut.clone(),
+        update_status: panel_ipc::UpdateStatus::Idle,
     };
     if let Some(config) = saved.first().or(legacy.as_ref()) {
         apply_config(&mut initial, config);
@@ -272,7 +294,7 @@ fn initial_view(
     Ok((initial, preferences))
 }
 
-fn observe(view: &RwLock<Snapshot>, app: &tauri::AppHandle, event: &str, data: &Value) {
+fn observe(view: &RwLock<Snapshot>, app: &Backend, event: &str, data: &Value) {
     match event {
         "connection_saved" => update(view, app, |s| {
             s.power = data["state"]["kind"].as_str().unwrap_or("unknown").into();
@@ -368,11 +390,7 @@ fn next_initial(initial: &mut Option<Initial>) -> Option<Initial> {
     })
 }
 
-async fn start_watcher(
-    state: &Desktop,
-    app: &tauri::AppHandle,
-    initial: Option<Initial>,
-) -> Result<()> {
+async fn start_watcher(state: &Desktop, app: &Backend, initial: Option<Initial>) -> Result<()> {
     anyhow::ensure!(
         !state.service_mode,
         "Windows service owns automatic synchronization"
@@ -408,7 +426,7 @@ async fn start_watcher(
             });
         }
     }
-    let task = tauri::async_runtime::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut receiver = receiver;
         let mut tasks = tokio::task::JoinSet::new();
         let mut senders = Vec::new();
@@ -476,15 +494,7 @@ async fn start_watcher(
     Ok(())
 }
 
-#[tauri::command]
-fn snapshot(state: State<'_, Desktop>) -> std::result::Result<Snapshot, String> {
-    read(&state)
-}
-
-async fn do_refresh(
-    state: &Desktop,
-    app: &tauri::AppHandle,
-) -> std::result::Result<Snapshot, String> {
+async fn do_refresh(state: &Desktop, app: &Backend) -> std::result::Result<(), String> {
     if state.service_mode {
         return service_request(state, app, ltac::service_ipc::Request::Refresh).await;
     }
@@ -493,7 +503,7 @@ async fn do_refresh(
         .try_lock()
         .map_err(|_| "다른 작업을 처리 중입니다.".to_owned())?;
     if read(state)?.busy {
-        return read(state);
+        return Ok(());
     }
     let config = Config::load(&state.path).map_err(|e| format!("{e:#}"))?;
     update(&state.view, app, |s| {
@@ -537,21 +547,13 @@ async fn do_refresh(
             });
         }
     }
-    read(state)
+    Ok(())
 }
-#[tauri::command]
-async fn refresh_status(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
-) -> std::result::Result<Snapshot, String> {
-    do_refresh(&state, &app).await
-}
-
 async fn do_automatic(
     state: &Desktop,
-    app: &tauri::AppHandle,
+    app: &Backend,
     enabled: bool,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -572,7 +574,7 @@ async fn do_automatic(
             return Err(error.to_string());
         }
         update(&state.view, app, |s| s.automatic = enabled);
-        return read(state);
+        return Ok(());
     }
     stop_watcher(state).await;
     update(&state.view, app, |s| s.automatic = enabled);
@@ -582,7 +584,7 @@ async fn do_automatic(
         fail(state, app, &format!("자동 동기화: {error:#}"));
         update(&state.view, app, |s| s.automatic = false);
         let _ = save_preferences(&state.path, false);
-        return read(state);
+        return Ok(());
     }
     if let Err(error) = save_preferences(&state.path, enabled) {
         stop_watcher(state).await;
@@ -595,21 +597,17 @@ async fn do_automatic(
             s.error = None;
         });
     }
-    read(state)
+    Ok(())
 }
-#[tauri::command]
 async fn set_automatic(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     enabled: bool,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     do_automatic(&state, &app, enabled).await
 }
 
-async fn do_discover(
-    state: &Desktop,
-    app: &tauri::AppHandle,
-) -> std::result::Result<Snapshot, String> {
+async fn do_discover(state: &Desktop, app: &Backend) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -627,7 +625,7 @@ async fn do_discover(
     state.candidates.lock().await.clear();
     let result = tokio::select! {
         result = discovery::discover() => result,
-        _ = &mut cancelled => return read(state),
+        _ = &mut cancelled => return Ok(()),
     };
     match result {
         Ok(mut devices) => {
@@ -663,22 +661,17 @@ async fn do_discover(
             });
         }
     }
-    read(state)
+    Ok(())
 }
-#[tauri::command]
-async fn discover_tvs(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
-) -> std::result::Result<Snapshot, String> {
+async fn discover_tvs(state: Arc<Desktop>, app: Backend) -> std::result::Result<(), String> {
     do_discover(&state, &app).await
 }
 
-#[tauri::command]
 async fn cancel_connection(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     home: Option<bool>,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     if read(&state)?.stage == "pairing" {
         state.pair_cancel.notify_waiters();
     }
@@ -701,18 +694,17 @@ async fn cancel_connection(
         s.busy = false;
         s.error = None;
     });
-    read(&state)
+    Ok(())
 }
 
-#[tauri::command]
 async fn pair_tv(
-    state: State<'_, Desktop>,
-    app: tauri::AppHandle,
+    state: Arc<Desktop>,
+    app: Backend,
     device_id: Option<String>,
     ip: Option<String>,
     reset: Option<bool>,
     mac: Option<String>,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     let _operation = state
         .operation
         .try_lock()
@@ -793,7 +785,7 @@ async fn pair_tv(
         _ = &mut cancelled => {
             update(&state.view, &app, |s| { s.busy = false; s.stage = if s.configured { "ready" } else { "choose" }.into(); });
             resume_automatic(&state, &app, automatic).await;
-            return read(&state);
+            return Ok(());
         }
     };
     match result {
@@ -816,7 +808,7 @@ async fn pair_tv(
                 fail(&state, &app, &format!("save paired device: {error:#}"));
                 update(&state.view, &app, |s| s.stage = "pair_error".into());
                 resume_automatic(&state, &app, automatic).await;
-                return read(&state);
+                return Ok(());
             }
             update(&state.view, &app, |s| {
                 apply_config(s, &config);
@@ -832,10 +824,10 @@ async fn pair_tv(
         }
     }
     resume_automatic(&state, &app, automatic).await;
-    read(&state)
+    Ok(())
 }
 
-async fn resume_automatic(state: &Desktop, app: &tauri::AppHandle, enabled: bool) {
+async fn resume_automatic(state: &Desktop, app: &Backend, enabled: bool) {
     if state.service_mode {
         let result = configure_service(state, enabled).await;
         if let Err(error) = result {
@@ -870,118 +862,7 @@ async fn resume_automatic(state: &Desktop, app: &tauri::AppHandle, enabled: bool
         fail(state, app, &format!("동기화 설정 저장: {error:#}"));
     }
 }
-
-const WEBVIEW_IDLE_GRACE: Duration = Duration::from_secs(30);
-
-#[derive(Default)]
-struct MainWindowLifecycle {
-    revision: AtomicU64,
-    has_opened: AtomicBool,
-}
-
-impl MainWindowLifecycle {
-    fn next_revision(&self) -> u64 {
-        self.revision
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1)
-    }
-
-    fn is_current(&self, revision: u64) -> bool {
-        self.revision.load(Ordering::Relaxed) == revision
-    }
-}
-
-fn show(app: &tauri::AppHandle) {
-    let lifecycle = app.state::<MainWindowLifecycle>();
-    let revision = lifecycle.next_revision();
-    if !lifecycle.has_opened.load(Ordering::Relaxed) {
-        show_main_window(app);
-        return;
-    }
-
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<Desktop>();
-        // Keep a live pairing visible while the TV is asking for approval.
-        if read(&state).is_ok_and(|s| s.stage != "pairing") {
-            state.discovery_cancel.notify_waiters();
-            let _operation = state.operation.lock().await;
-            if !app.state::<MainWindowLifecycle>().is_current(revision) {
-                return;
-            }
-            update(&state.view, &app, |s| {
-                s.stage = "ready".into();
-                s.busy = false;
-            });
-            if let Ok(snapshot) = read(&state) {
-                let _ = app.emit("ltac-opened", snapshot);
-            }
-        }
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if handle.state::<MainWindowLifecycle>().is_current(revision) {
-                show_main_window(&handle);
-            }
-        });
-    });
-}
-
-fn show_main_window(app: &tauri::AppHandle) {
-    if app.get_webview_window("main").is_none() {
-        let result = app
-            .config()
-            .app
-            .windows
-            .first()
-            .context("Missing main window configuration")
-            .and_then(|config| Ok(tauri::WebviewWindowBuilder::from_config(app, config)?.build()?));
-        if let Err(error) = result {
-            if let Some(state) = app.try_state::<Desktop>() {
-                fail(&state, app, &format!("창 생성: {error:#}"));
-            }
-            return;
-        }
-    }
-    if let Some(window) = app.get_webview_window("main") {
-        app.state::<MainWindowLifecycle>()
-            .has_opened
-            .store(true, Ordering::Relaxed);
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-}
-
-fn release_hidden_webview(app: tauri::AppHandle, revision: u64) {
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(WEBVIEW_IDLE_GRACE).await;
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if !handle.state::<MainWindowLifecycle>().is_current(revision) {
-                return;
-            }
-            let Some(window) = handle.get_webview_window("main") else {
-                return;
-            };
-            if !window.is_visible().is_ok_and(|visible| !visible) {
-                return;
-            }
-            let state = handle.state::<Desktop>();
-            let updater = handle.state::<crate::updater::UpdateLock>();
-            if let Ok(_operation) = state.operation.try_lock()
-                && let Ok(_update) = updater.try_lock()
-                && read(&state)
-                    .is_ok_and(|s| !s.busy && s.stage != "pairing" && s.stage != "searching")
-            {
-                let _ = window.destroy();
-            } else {
-                release_hidden_webview(handle.clone(), revision);
-            }
-        });
-    });
-}
-
-fn apply_service(state: &Desktop, app: &tauri::AppHandle, remote: ltac::service_ipc::Snapshot) {
+fn apply_service(state: &Desktop, app: &Backend, remote: ltac::service_ipc::Snapshot) {
     update(&state.view, app, |s| apply_service_snapshot(s, remote));
 }
 
@@ -1001,9 +882,9 @@ fn apply_service_snapshot(s: &mut Snapshot, remote: ltac::service_ipc::Snapshot)
 
 async fn service_request(
     state: &Desktop,
-    app: &tauri::AppHandle,
+    app: &Backend,
     request: ltac::service_ipc::Request,
-) -> std::result::Result<Snapshot, String> {
+) -> std::result::Result<(), String> {
     match ltac::service_ipc::request(request).await {
         Ok(remote) => apply_service(state, app, remote),
         Err(error) => {
@@ -1015,10 +896,10 @@ async fn service_request(
             });
         }
     }
-    read(state)
+    Ok(())
 }
 
-fn setup(app: &mut tauri::App) -> Result<()> {
+fn setup(app: &Backend) -> Result<Arc<Desktop>> {
     let started = std::time::Instant::now();
     let service_mode = ltac::service_ipc::installed()?;
     let path = default_path()?;
@@ -1032,14 +913,16 @@ fn setup(app: &mut tauri::App) -> Result<()> {
         .open(directory.join("command.lock"))?;
     lock.try_lock()
         .context("다른 LTAC가 실행 중입니다. CLI를 종료한 뒤 다시 열어 주세요.")?;
-    app.autolaunch().enable()?;
-    let (initial_view, preferences) =
-        initial_view(&path, app.autolaunch().is_enabled()?, service_mode)?;
+    native::enable_autostart()?;
+    let (mut initial_view, preferences) = initial_view(&path, true, service_mode)?;
+    if crate::updater::completed_update() {
+        initial_view.update_status = panel_ipc::UpdateStatus::Installed;
+    }
     let configured = initial_view.configured;
     let discover_on_start = initial_view.stage == "searching";
     let view = Arc::new(RwLock::new(initial_view));
     let observer_view = view.clone();
-    let observer_app = app.handle().clone();
+    let observer_app = app.clone();
     let mut journal = Journal::open(&directory.join("events.jsonl"))?
         .best_effort()
         .with_observer(move |event, data| observe(&observer_view, &observer_app, event, data));
@@ -1052,19 +935,20 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     // and intervals where automatic synchronization is disabled.
     // The desktop also needs interactive resume for a one-shot sleep shortcut
     // when the service's automatic policy is disabled.
-    let source = Some(tauri::async_runtime::block_on(
-        ltac::windows_events::Source::start(native_sender, true),
-    )?);
+    let source = Some(
+        app.runtime
+            .block_on(ltac::windows_events::Source::start(native_sender, true))?,
+    );
     if let Some(source) = &source {
         source.set_shutdown_relay(service_mode && preferences.keep_tv_on);
     }
-    let hotkey = ui::Hotkey::start(app.handle().clone(), false);
-    let screen_hotkey = ui::Hotkey::start(app.handle().clone(), true);
+    let hotkey = ui::Hotkey::start(app.clone(), false);
+    let screen_hotkey = ui::Hotkey::start(app.clone(), true);
     if preferences.screen_enabled
         && preferences.screen_shortcut_enabled
         && let Err(error) = screen_hotkey.set(preferences.screen_shortcut.clone())
     {
-        update(&view, app.handle(), |s| {
+        update(&view, app, |s| {
             s.screen_shortcut_enabled = false;
             s.error = Some(error);
         });
@@ -1073,12 +957,12 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     if preferences.shortcut_enabled
         && let Err(error) = hotkey.set(preferences.shortcut.clone())
     {
-        update(&view, app.handle(), |s| {
+        update(&view, app, |s| {
             s.shortcut_enabled = false;
             s.error = Some(error);
         });
     }
-    app.manage(Desktop {
+    let desktop = Arc::new(Desktop {
         path,
         journal,
         view,
@@ -1102,14 +986,18 @@ fn setup(app: &mut tauri::App) -> Result<()> {
         shortcut_sleep: std::sync::atomic::AtomicBool::new(false),
         _lock: lock,
     });
-    screen::start(app.handle().clone(), screen_toggles);
+    app.desktop
+        .set(Arc::downgrade(&desktop))
+        .ok()
+        .context("Duplicate setup")?;
+    screen::start(app.clone(), screen_toggles);
 
     if service_mode {
-        let handle = app.handle().clone();
-        tauri::async_runtime::spawn(async move {
+        let handle = app.clone();
+        tokio::spawn(async move {
             let mut retry = 1u64;
             loop {
-                let state = handle.state::<Desktop>();
+                let state = handle.state();
                 let result = ltac::service_ipc::subscribe(|remote| {
                     retry = 1;
                     apply_service(&state, &handle, remote);
@@ -1134,11 +1022,11 @@ fn setup(app: &mut tauri::App) -> Result<()> {
     }
 
     let (topology_sender, mut topology_events) = tokio::sync::watch::channel(0u64);
-    let topology_app = app.handle().clone();
-    tauri::async_runtime::spawn(async move {
+    let topology_app = app.clone();
+    tokio::spawn(async move {
         while topology_events.changed().await.is_ok() {
             let app = topology_app.clone();
-            let state = app.state::<Desktop>();
+            let state = app.state();
             let _operation = state.operation.lock().await;
             topology_events.borrow_and_update();
             if ltac::lifecycle::is_ending() {
@@ -1160,10 +1048,10 @@ fn setup(app: &mut tauri::App) -> Result<()> {
             }
         }
     });
-    let handle = app.handle().clone();
-    tauri::async_runtime::spawn(async move {
+    let handle = app.clone();
+    tokio::spawn(async move {
         while let Some(notice) = native_events.recv().await {
-            let state = handle.state::<Desktop>();
+            let state = handle.state();
             let phase = match notice.event {
                 Event::ShutdownQuery => Some(ltac::service_ipc::ShutdownPhase::Query),
                 Event::ShutdownCancelled => Some(ltac::service_ipc::ShutdownPhase::Cancel),
@@ -1199,8 +1087,8 @@ fn setup(app: &mut tauri::App) -> Result<()> {
                 read(&state).is_ok_and(|s| s.automatic),
             ) {
                 let app = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    let state = app.state::<Desktop>();
+                tokio::spawn(async move {
+                    let state = app.state();
                     if let Err(error) = ui::restore_after_sleep(&state, &app).await {
                         fail(&state, &app, &format!("sleep resume: {error:#}"));
                     }
@@ -1263,10 +1151,10 @@ fn setup(app: &mut tauri::App) -> Result<()> {
         }
     });
 
-    // Arm control before constructing tray menus or initializing WebView2.
-    let handle = app.handle().clone();
-    tauri::async_runtime::spawn(async move {
-        let state = handle.state::<Desktop>();
+    // Arm control before constructing tray menus or initializing GPUI.
+    let handle = app.clone();
+    tokio::spawn(async move {
+        let state = handle.state();
         let _operation = state.operation.lock().await;
         if !configured {
             // Discovery owns this lock itself. Do not gate first-run discovery
@@ -1292,89 +1180,14 @@ fn setup(app: &mut tauri::App) -> Result<()> {
             "desktop_control_ready",
             json!({
                 "elapsed_ms": started.elapsed().as_millis(),
-                "webview_deferred": true
+                "ui": "gpui"
             }),
         );
     });
 
-    let open = MenuItem::with_id(app, "open", "LTAC 열기", true, None::<&str>)?;
-    let automatic = MenuItem::with_id(
-        app,
-        "automatic",
-        "자동 동기화 켜기 / 끄기",
-        true,
-        None::<&str>,
-    )?;
-    let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &automatic, &quit])?;
-    app.manage(UiMenu {
-        open,
-        automatic,
-        quit,
-    });
-    let language = app
-        .path()
-        .app_config_dir()
-        .ok()
-        .and_then(|path| fs::read_to_string(path.join("ui-language.txt")).ok())
-        .unwrap_or_else(system_locale);
-    let _ = set_ui_language(app.handle().clone(), language);
-    // Select the original-derived ICO entry at the tray's native pixel size.
-    // The window's default icon uses the larger taskbar size.
-    let tray_size = unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(
-            windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON,
-        )
-    }
-    .max(16) as u32;
-    TrayIconBuilder::with_id("ltac")
-        .icon(tauri::image::Image::from_app_icon_resource(tray_size)?)
-        .tooltip("LTAC")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_tray_icon_event(|tray, event| {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-            ) {
-                show(tray.app_handle());
-            }
-        })
-        .on_menu_event(|app, event| {
-            let handle = app.clone();
-            let id = event.id.as_ref().to_owned();
-            if id == "open" {
-                show(app);
-                return;
-            }
-            tauri::async_runtime::spawn(async move {
-                let state = handle.state::<Desktop>();
-                match id.as_str() {
-                    "automatic" => {
-                        if let Ok(snapshot) = read(&state) {
-                            let _ = do_automatic(&state, &handle, !snapshot.automatic).await;
-                        }
-                    }
-                    "quit" => {
-                        stop_watcher(&state).await;
-                        let _ = state.journal.clone().record("desktop_stopped", json!({}));
-                        handle.exit(0);
-                    }
-                    _ => {}
-                }
-            });
-        })
-        .build(app)?;
-    if !std::env::args().any(|arg| arg == "--background") {
-        show(app.handle());
-    }
-    let handle = app.handle().clone();
-    tauri::async_runtime::spawn(async move {
-        let state = handle.state::<Desktop>();
+    let handle = app.clone();
+    tokio::spawn(async move {
+        let state = handle.state();
         if state.service_mode || !configured {
             return;
         }
@@ -1388,37 +1201,8 @@ fn setup(app: &mut tauri::App) -> Result<()> {
             let _ = do_discover(&state, &handle).await;
         }
     });
-    Ok(())
+    Ok(desktop)
 }
-
-struct UiMenu {
-    open: MenuItem<tauri::Wry>,
-    automatic: MenuItem<tauri::Wry>,
-    quit: MenuItem<tauri::Wry>,
-}
-
-#[tauri::command]
-fn set_ui_language(app: tauri::AppHandle, language: String) -> std::result::Result<(), String> {
-    let code = language.split(['-', '_']).next().unwrap_or("en");
-    let labels = match code {
-        "ko" => ["LTAC 열기", "자동 동기화 켜기 / 끄기", "종료"],
-        "ja" => ["LTACを開く", "自動同期のオン／オフ", "終了"],
-        _ => ["Open LTAC", "Toggle automatic sync", "Quit"],
-    };
-    let menu = app.state::<UiMenu>();
-    menu.open.set_text(labels[0]).map_err(|e| e.to_string())?;
-    menu.automatic
-        .set_text(labels[1])
-        .map_err(|e| e.to_string())?;
-    menu.quit.set_text(labels[2]).map_err(|e| e.to_string())?;
-    if let Ok(path) = app.path().app_config_dir() {
-        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-        fs::write(path.join("ui-language.txt"), code).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-#[tauri::command]
 fn system_locale() -> String {
     let mut name = [0u16; 85];
     // The Windows display language can differ from the regional date/number locale.
@@ -1435,59 +1219,6 @@ fn system_locale() -> String {
     } else {
         "en".into()
     }
-}
-
-pub fn run() -> Result<()> {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(crate::updater::UpdateLock::default())
-        .manage(MainWindowLifecycle::default())
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec!["--background"]),
-        ))
-        .setup(|app| setup(app).map_err(Into::into))
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window.label() == "main"
-            {
-                api.prevent_close();
-                if window.hide().is_ok() {
-                    let revision = window.state::<MainWindowLifecycle>().next_revision();
-                    release_hidden_webview(window.app_handle().clone(), revision);
-                }
-            }
-        })
-        .invoke_handler(tauri::generate_handler![
-            system_locale,
-            set_ui_language,
-            snapshot,
-            refresh_status,
-            set_automatic,
-            pair_tv,
-            discover_tvs,
-            cancel_connection,
-            ui::edit_device,
-            ui::set_device_hdmi,
-            ui::remove_device,
-            ui::set_shortcut,
-            screen::set_screen_protection,
-            ui::set_keep_tv_on,
-            crate::updater::update_status,
-            crate::updater::check_for_updates_manual
-        ])
-        .build(tauri::generate_context!())?
-        .run(|_, event| {
-            // Releasing the last WebView leaves the tray and background work running.
-            if let tauri::RunEvent::ExitRequested {
-                api, code: None, ..
-            } = event
-            {
-                api.prevent_exit();
-            }
-        });
-    Ok(())
 }
 
 #[cfg(test)]

@@ -17,6 +17,17 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator installation is required.' }
 $install = [IO.Path]::GetFullPath($InstallDirectory)
+if ($Action -in @('Stop', 'Remove')) {
+    $priorPaths = @('LTAC.exe', 'ltac-desktop.exe') | ForEach-Object { Join-Path $install $_ }
+    Get-Process -Name 'LTAC', 'ltac-desktop' -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Path -and $_.Path -in $priorPaths) {
+            if (-not $_.HasExited) {
+                Stop-Process -InputObject $_ -Force
+                if (-not $_.WaitForExit(10000)) { throw 'LTAC did not exit before setup.' }
+            }
+        }
+    }
+}
 $service = Get-Service -Name LTACPower -ErrorAction SilentlyContinue
 if ($service -and $service.Status -ne 'Stopped') {
     Stop-Service -Name LTACPower -ErrorAction Stop

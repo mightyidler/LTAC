@@ -13,7 +13,13 @@ $installerPath = (Resolve-Path -LiteralPath $Installer).Path
 function Run-Installer([string]$Path, [string]$Arguments) {
     $process = Start-Process -FilePath $Path -ArgumentList $Arguments -WindowStyle Hidden -PassThru
     if (-not $process.WaitForExit(120000)) { throw "Installer timed out: $Path" }
-    if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode): $Path" }
+    if ($process.ExitCode -ne 0) {
+        $installationLog = Join-Path $data 'installation.log'
+        if (Test-Path -LiteralPath $installationLog) {
+            Get-Content -LiteralPath $installationLog -Tail 25 | Write-Output
+        }
+        throw "Installer exited with $($process.ExitCode): $Path"
+    }
 }
 for ($attempt = 1; $attempt -le 2; $attempt++) {
     Run-Installer $installerPath '/S'

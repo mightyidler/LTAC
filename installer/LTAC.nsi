@@ -55,7 +55,15 @@ Function .onInit
     StrCpy $INSTDIR "$PROGRAMFILES64\LTAC"
   ${EndIf}
   ; Only keep destinations below the 64-bit Program Files folder.
-  GetFullPathName $INSTDIR "$INSTDIR"
+  ; Resolve a fresh destination without requiring the directory to exist.
+  StrCpy $0 $INSTDIR
+  System::Call 'kernel32::GetFullPathNameW(w r0, i ${NSIS_MAX_STRLEN}, w .r1, p 0) i .r2'
+  ${If} $2 == 0
+  ${OrIf} $2 >= ${NSIS_MAX_STRLEN}
+    SetErrorLevel 1
+    Abort "LTAC could not resolve its installation directory."
+  ${EndIf}
+  StrCpy $INSTDIR $1
   StrCpy $0 "$PROGRAMFILES64\"
   StrLen $1 $0
   StrCpy $2 "$INSTDIR" $1

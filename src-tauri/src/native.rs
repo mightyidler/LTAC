@@ -253,6 +253,7 @@ async fn show(
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         is_resizable: false,
+        inactive_frame_interval: None,
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {

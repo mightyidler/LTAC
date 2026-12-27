@@ -28,6 +28,8 @@ mod locale;
 mod native;
 #[path = "panel_ipc.rs"]
 mod panel_ipc;
+#[path = "taskbar.rs"]
+mod taskbar;
 #[path = "view.rs"]
 mod view;
 pub use native::run;
@@ -84,6 +86,8 @@ pub struct Snapshot {
     screen_shortcut: Option<String>,
     game_background: game_background::Settings,
     game_background_error: bool,
+    taskbar_enabled: bool,
+    taskbar_error: bool,
     update_status: panel_ipc::UpdateStatus,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -104,6 +108,7 @@ struct Preferences {
     screen_shortcut_enabled: bool,
     screen_shortcut: Option<String>,
     game_background: game_background::Settings,
+    taskbar_enabled: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -117,6 +122,7 @@ impl Default for Preferences {
             screen_shortcut_enabled: false,
             screen_shortcut: None,
             game_background: Default::default(),
+            taskbar_enabled: false,
         }
     }
 }
@@ -132,6 +138,7 @@ impl From<&Snapshot> for Preferences {
             screen_shortcut_enabled: s.screen_shortcut_enabled,
             screen_shortcut: s.screen_shortcut.clone(),
             game_background: s.game_background.clone(),
+            taskbar_enabled: s.taskbar_enabled,
         }
     }
 }
@@ -151,6 +158,7 @@ pub struct Desktop {
     hotkey: ui::Hotkey,
     screen_hotkey: ui::Hotkey,
     game_background: game_background::Monitor,
+    taskbar: std::sync::Mutex<Option<taskbar::Monitor>>,
     screen_toggle: tokio::sync::mpsc::Sender<()>,
     screen_changed: tokio::sync::Notify,
     screen_epoch: std::sync::atomic::AtomicU64,
@@ -293,6 +301,8 @@ fn initial_view(
         screen_shortcut_enabled: preferences.screen_shortcut_enabled,
         screen_shortcut: preferences.screen_shortcut.clone(),
         game_background: preferences.game_background.clone(),
+        taskbar_enabled: preferences.taskbar_enabled,
+        taskbar_error: false,
         game_background_error: false,
         update_status: panel_ipc::UpdateStatus::Idle,
     };
@@ -931,8 +941,11 @@ fn setup(app: &Backend) -> Result<Arc<Desktop>> {
         .open(directory.join("command.lock"))?;
     lock.try_lock()
         .context("다른 LTAC가 실행 중입니다. CLI를 종료한 뒤 다시 열어 주세요.")?;
-    native::enable_autostart()?;
-    let (mut initial_view, preferences) = initial_view(&path, true, service_mode)?;
+    let installed = crate::updater::is_installed_desktop().unwrap_or(false);
+    if installed {
+        native::remove_legacy_autostart();
+    }
+    let (mut initial_view, preferences) = initial_view(&path, installed, service_mode)?;
     if crate::updater::completed_update() {
         initial_view.update_status = panel_ipc::UpdateStatus::Installed;
     }
@@ -1000,6 +1013,7 @@ fn setup(app: &Backend) -> Result<Arc<Desktop>> {
         hotkey,
         screen_hotkey,
         game_background,
+        taskbar: Default::default(),
         screen_toggle,
         screen_changed: tokio::sync::Notify::new(),
         screen_epoch: std::sync::atomic::AtomicU64::new(0),
@@ -1014,6 +1028,12 @@ fn setup(app: &Backend) -> Result<Arc<Desktop>> {
         .set(Arc::downgrade(&desktop))
         .ok()
         .context("Duplicate setup")?;
+    if preferences.taskbar_enabled {
+        match taskbar::Monitor::start(app.clone()) {
+            Ok(monitor) => *desktop.taskbar.lock().unwrap() = Some(monitor),
+            Err(_) => update(&desktop.view, app, |s| s.taskbar_error = true),
+        }
+    }
     screen::start(app.clone(), screen_toggles);
 
     if service_mode {

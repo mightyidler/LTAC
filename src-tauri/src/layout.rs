@@ -9,6 +9,8 @@ pub(super) const SLEEP_SWITCH: usize = 2;
 pub(super) const SCREEN_SWITCH: usize = 3;
 pub(super) const SCREEN_SHORTCUT_SWITCH: usize = 4;
 pub(super) const GAME_SWITCH: usize = 5;
+const TASKBAR_SWITCH: usize = 6;
+const SWITCH_COUNT: usize = 7;
 const SHORTCUT_ROW_HEIGHT: f32 = 52.;
 #[derive(Clone)]
 pub(super) enum Menu {
@@ -224,9 +226,9 @@ pub(super) struct Effects {
     pub cancelled: bool,
     pairing: Instant,
     ribbon: motion::RibbonFrame,
-    switches: [Instant; 6],
-    switch_press: [(bool, f32, Instant); 6],
-    reveal_from: [f32; 6],
+    switches: [Instant; SWITCH_COUNT],
+    switch_press: [(bool, f32, Instant); SWITCH_COUNT],
+    reveal_from: [f32; SWITCH_COUNT],
     shortcut_copy: [Option<ShortcutTransition>; 3],
     current: Option<Page>,
     outgoing: Option<Page>,
@@ -237,7 +239,7 @@ pub(super) struct Effects {
     header_scroll: (bool, f32, Instant),
     home_reveal: Option<Instant>,
 }
-fn flags(s: &Snapshot) -> [bool; 6] {
+fn flags(s: &Snapshot) -> [bool; SWITCH_COUNT] {
     [
         s.automatic,
         s.keep_tv_on,
@@ -245,6 +247,7 @@ fn flags(s: &Snapshot) -> [bool; 6] {
         s.screen_enabled,
         s.screen_shortcut_enabled,
         s.game_background.enabled,
+        s.taskbar_enabled,
     ]
 }
 
@@ -301,8 +304,8 @@ impl Effects {
             cancelled: false,
             pairing: now,
             ribbon: Default::default(),
-            switches: [past; 6],
-            switch_press: [(false, 0., past); 6],
+            switches: [past; SWITCH_COUNT],
+            switch_press: [(false, 0., past); SWITCH_COUNT],
             reveal_from: flags(s).map(f32::from),
             shortcut_copy: [None, None, None],
             current: None,
@@ -1202,6 +1205,19 @@ impl Panel {
                     )
                     .text_color(p.red),
                 )
+            })
+            .child(appear(p.heading(self.t("작업 표시줄")).mt(px(16.))))
+            .child(appear(toggle(
+                TASKBAR_SWITCH,
+                "투명 작업 표시줄",
+                "평소엔 투명하고, 창을 최대화하면 검게 바뀝니다.",
+                Action::Taskbar(!s.taskbar_enabled),
+            )))
+            .when(s.taskbar_error, |content| {
+                content.child(appear(
+                    label(self.t("작업 표시줄 스타일을 적용하지 못했어요."), 12., 16.)
+                        .text_color(p.red),
+                ))
             })
             .child(appear(p.heading(self.t("일반")).mt(px(16.))));
         for (id, key, value, page) in [

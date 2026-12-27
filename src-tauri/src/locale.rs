@@ -133,6 +133,18 @@ impl Language {
             "일반" => tr(key, "General", "一般"),
             "언어" => tr(key, "Language", "言語"),
             "테마" => tr(key, "Theme", "テーマ"),
+            "작업 표시줄" => tr(key, "Taskbar", "タスクバー"),
+            "투명 작업 표시줄" => tr(key, "Transparent taskbar", "透明なタスクバー"),
+            "평소엔 투명하고, 창을 최대화하면 검게 바뀝니다." => tr(
+                key,
+                "Usually transparent, turns black when a window is maximized.",
+                "普段は透明で、ウィンドウを最大化すると黒になります。",
+            ),
+            "작업 표시줄 스타일을 적용하지 못했어요." => tr(
+                key,
+                "Could not apply the taskbar style.",
+                "タスクバーの外観を変更できませんでした。",
+            ),
             "확인 중" => tr(key, "Checking", "確認中"),
             "업데이트 확인" => tr(key, "Check for updates", "更新を確認"),
             "업데이트 진행 중" => tr(key, "Installing update", "更新中"),

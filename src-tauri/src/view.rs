@@ -74,6 +74,7 @@ enum Action {
     Sleep(bool),
     Screen(bool, bool),
     GameBackground(game_background::Edit),
+    Taskbar(bool),
     Record(Shortcut),
     Language(Language),
     Theme(Appearance),
@@ -640,6 +641,7 @@ impl Panel {
                 s.screen_shortcut.clone(),
             ),
             Action::GameBackground(edit) => Command::GameBackground(edit),
+            Action::Taskbar(on) => Command::Taskbar(on),
             Action::Assign(target, key) => match target {
                 Shortcut::Sleep => Command::Sleep(true, Some(key)),
                 Shortcut::Screen => {

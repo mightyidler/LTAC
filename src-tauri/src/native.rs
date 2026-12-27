@@ -99,14 +99,15 @@ pub(super) fn shortcut_keys(
     Ok(rx)
 }
 
-pub(super) fn enable_autostart() -> Result<()> {
-    let (key, _) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
-    let command = format!("\"{}\" --background", std::env::current_exe()?.display());
-    if key.get_value::<String, _>("LTAC").ok().as_ref() != Some(&command) {
-        key.set_value("LTAC", &command)?;
+pub(super) fn remove_legacy_autostart() {
+    use winreg::{RegKey, enums::*};
+    // The installer cleans up loaded profiles. Handle profiles first loaded after the update.
+    if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        KEY_SET_VALUE,
+    ) {
+        let _ = key.delete_value("LTAC");
     }
-    Ok(())
 }
 
 pub(super) enum Message {
@@ -367,6 +368,14 @@ pub fn run() -> Result<()> {
     };
     let desktop = setup(&backend)?;
     let (_tray, labels) = tray(tx.clone(), locale::language())?;
+    let updater = runtime.spawn({
+        let tx = tx.clone();
+        async move {
+            if crate::updater::wait_for_installation().await.is_ok() {
+                let _ = tx.send(Message::Quit);
+            }
+        }
+    });
     let mut settings: Option<SettingsProcess> = None;
     if !background {
         tx.send(Message::Open)?;
@@ -399,10 +408,19 @@ pub fn run() -> Result<()> {
             }
         }
     })();
+    updater.abort();
     if let Some(child) = settings {
         child.close();
     }
     desktop.game_background.stop();
+    if let Some(monitor) = desktop
+        .taskbar
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        monitor.stop();
+    }
     runtime.block_on(stop_watcher(&desktop));
     result?;
     desktop

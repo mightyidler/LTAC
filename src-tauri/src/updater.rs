@@ -3,7 +3,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::Deserialize;
-use std::{fs, io::Write, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Deserialize)]
 struct Release {
@@ -53,6 +58,9 @@ fn pending_version() -> Result<PathBuf> {
 }
 
 pub fn completed_update() -> bool {
+    if std::env::args().any(|arg| arg == "--updated") {
+        return true;
+    }
     static COMPLETED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *COMPLETED.get_or_init(|| {
         pending_version().is_ok_and(|path| {
@@ -63,9 +71,7 @@ pub fn completed_update() -> bool {
     })
 }
 
-pub async fn check(installing: impl FnOnce()) -> Result<bool> {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = LOCK.try_lock().context("Update in progress")?;
+async fn stage(path: &Path, installing: impl FnOnce()) -> Result<bool> {
     let (endpoint, key) = config()?;
     let client = reqwest::Client::builder()
         .https_only(true)
@@ -106,51 +112,99 @@ pub async fn check(installing: impl FnOnce()) -> Result<bool> {
             .any(|part| part == format!("file:{file}")),
         "Unexpected installer name"
     );
-    let mut installer = tempfile::Builder::new()
-        .prefix("LTAC-")
-        .suffix(".exe")
-        .tempfile()?;
-    installer.write_all(&bytes)?;
-    let path = installer.into_temp_path();
-    tokio::task::spawn_blocking(move || {
-        let pending = pending_version()?;
-        fs::create_dir_all(
-            pending
-                .parent()
-                .context("Missing update marker directory")?,
-        )?;
-        fs::write(&pending, version.to_string())?;
-        let result = launch(path);
-        if result.is_err() {
-            let _ = fs::remove_file(pending);
-        }
-        result
-    })
-    .await??;
+    fs::File::create_new(path)?.write_all(&bytes)?;
     Ok(true)
 }
 
-fn launch(path: tempfile::TempPath) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::{
-        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-        core::w,
-    };
-    let executable: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    // The per-machine NSIS installer prompts for elevation and relaunches LTAC.
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            w!("runas"),
-            executable.as_ptr(),
-            w!("/P /UPDATE /R"),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    ensure!(result as usize > 32, "Could not start installer");
-    path.keep()?;
-    Ok(())
+const REGISTRY_KEY: &str = r"Software\LTAC\LTAC";
+
+pub fn stage_for_installer(path: &Path, run: &str) -> Result<bool> {
+    use winreg::{RegKey, enums::*};
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(REGISTRY_KEY, KEY_SET_VALUE | KEY_WOW64_64KEY)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(stage(path, || {
+        let _ = key.set_value("UpdateStatus", &format!("{run}:downloading"));
+    }))
+}
+
+fn status() -> Result<String> {
+    Ok(installation_key()?.get_value("UpdateStatus")?)
+}
+
+fn installation_key() -> std::io::Result<winreg::RegKey> {
+    use winreg::{RegKey, enums::*};
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(REGISTRY_KEY, KEY_READ | KEY_WOW64_64KEY)
+}
+
+pub(crate) fn is_installed_desktop() -> Result<bool> {
+    let root: std::ffi::OsString = installation_key()?.get_value("")?;
+    let installed = Path::new(&root).join("LTAC.exe");
+    Ok(std::env::current_exe()?
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&installed.to_string_lossy()))
+}
+
+pub async fn wait_for_installation() -> Result<()> {
+    ensure!(
+        is_installed_desktop()?,
+        "LTAC is running outside the installation directory"
+    );
+    let initial = status().unwrap_or_default();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if status().is_ok_and(|status| status != initial && status.ends_with(":installing")) {
+            return Ok(());
+        }
+    }
+}
+
+pub async fn request(installing: impl FnOnce()) -> Result<bool> {
+    use std::os::windows::process::CommandExt;
+    let previous = status().unwrap_or_default();
+    let already_running = previous.ends_with(":checking")
+        || previous.ends_with(":downloading")
+        || previous.ends_with(":installing")
+        || previous.ends_with(":restarting");
+    tokio::task::spawn_blocking(|| -> Result<()> {
+        let result = std::process::Command::new("schtasks.exe")
+            .args(["/Run", "/TN", "LTAC Update"])
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "Could not start the LTAC update task"
+        );
+        Ok(())
+    })
+    .await??;
+    let mut installing = Some(installing);
+    tokio::time::timeout(Duration::from_secs(360), async {
+        loop {
+            let current = status().unwrap_or_default();
+            if (already_running || current != previous)
+                && let Some((_, phase)) = current.split_once(':')
+            {
+                match phase {
+                    "downloading" | "installing" | "restarting" => {
+                        if let Some(notify) = installing.take() {
+                            notify();
+                        }
+                    }
+                    "latest" => return Ok(false),
+                    "installed" => return Ok(true),
+                    "failed" => anyhow::bail!("LTAC update failed"),
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .context("LTAC update task timed out")?
 }
 
 #[cfg(test)]

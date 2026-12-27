@@ -4,6 +4,7 @@ fn main() {
     let mut font = woff2_patched::convert_woff2_to_ttf(&mut source).expect("Pretendard font");
     track_ui_font(&mut font);
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    build_taskbar_extension(&out);
     std::fs::write(out.join("LtacUi.ttf"), font).unwrap();
     winresource::WindowsResource::new()
         .set_icon("../resources/icons/app/icon.ico")
@@ -12,6 +13,56 @@ fn main() {
         .set("ProductName", "LTAC")
         .compile()
         .expect("Windows resources");
+}
+
+fn build_taskbar_extension(out: &std::path::Path) {
+    println!("cargo:rerun-if-changed=native/taskbar.cpp");
+    let compiler = cc::Build::new().cpp(true).get_compiler();
+    let mut command = compiler.to_command();
+    command.current_dir(out);
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("native/taskbar.cpp");
+    if compiler.is_like_msvc() {
+        command
+            .args([
+                "/std:c++17",
+                "/LD",
+                "/MT",
+                "/EHsc",
+                "/Fe:LtacTaskbarExtension.dll",
+            ])
+            .arg(source)
+            .args([
+                "/link",
+                "user32.lib",
+                "ole32.lib",
+                "oleaut32.lib",
+                "uuid.lib",
+                "runtimeobject.lib",
+            ]);
+    } else {
+        command
+            .args([
+                "-std=c++17",
+                "-shared",
+                "-static",
+                "-o",
+                "LtacTaskbarExtension.dll",
+            ])
+            .arg(source)
+            .args([
+                "-luser32",
+                "-lole32",
+                "-loleaut32",
+                "-luuid",
+                "-lruntimeobject",
+            ]);
+    }
+    assert!(
+        command
+            .status()
+            .expect("start the taskbar compiler")
+            .success()
+    );
 }
 
 // GPUI uses the same advances for measurement, wrapping, hit-testing and painting.

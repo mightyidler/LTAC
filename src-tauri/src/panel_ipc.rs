@@ -57,6 +57,7 @@ pub(super) enum Command {
     Sleep(bool, Option<String>),
     Screen(bool, u32, bool, Option<String>),
     GameBackground(game_background::Edit),
+    Taskbar(bool),
     LanguageChanged,
     Update,
 }
@@ -79,6 +80,7 @@ impl Command {
                 screen::set_screen_protection(state, app, on, seconds, shortcut, key).await
             }
             Self::GameBackground(edit) => game_background::save_settings(state, app, edit).await,
+            Self::Taskbar(on) => taskbar::set_enabled(state, app, on).await,
             Self::LanguageChanged => tray
                 .send(native::Message::LanguageChanged)
                 .map_err(|error| error.to_string()),
@@ -91,27 +93,20 @@ impl Command {
                     snapshot.update_status = UpdateStatus::Checking;
                     app.changed.notify_one();
                 }
-                match crate::updater::check(|| {
+                let result = crate::updater::request(|| {
                     update(&state.view, &app, |s| {
                         s.update_status = UpdateStatus::Installing
                     });
                 })
-                .await
-                {
-                    Ok(true) => tray
-                        .send(native::Message::Quit)
-                        .map_err(|error| error.to_string()),
-                    result => {
-                        update(&state.view, &app, |s| {
-                            s.update_status = if result.is_ok() {
-                                UpdateStatus::Latest
-                            } else {
-                                UpdateStatus::Retry
-                            };
-                        });
-                        Ok(())
-                    }
-                }
+                .await;
+                update(&state.view, &app, |s| {
+                    s.update_status = match result {
+                        Ok(true) => UpdateStatus::Installed,
+                        Ok(false) => UpdateStatus::Latest,
+                        Err(_) => UpdateStatus::Retry,
+                    };
+                });
+                Ok(())
             }
         }
     }

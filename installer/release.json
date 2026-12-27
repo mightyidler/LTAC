@@ -11,6 +11,7 @@
     "LTAC.ico": "resources/icons/app/icon.ico",
     "Pretendard-OFL.txt": "resources/public/fonts/pretendard/OFL.txt",
     "GPUI-Renderer-LICENSE.txt": "src-tauri/vendor/gpui_renderer_d3d11/LICENSE-APACHE",
-    "Manage-Service.ps1": "tools/Manage-Service.ps1"
+    "Manage-Service.ps1": "tools/Manage-Service.ps1",
+    "Update-LTAC.ps1": "tools/Update-LTAC.ps1"
   }
 }

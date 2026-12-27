@@ -5,11 +5,14 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Run this installation lifecycle test only on the disposable GitHub Actions runner.' }
 if (Get-Service LTACPower -ErrorAction SilentlyContinue) { throw 'Refusing to replace an existing LTAC service.' }
+if (Get-ScheduledTask -TaskName 'LTAC Update' -ErrorAction SilentlyContinue) { throw 'Refusing to replace an existing LTAC update task.' }
+if (Get-ScheduledTask -TaskName 'LTAC Startup' -ErrorAction SilentlyContinue) { throw 'Refusing to replace an existing LTAC startup task.' }
 $data = Join-Path $env:ProgramData 'LTAC\Service'
 $userData = Join-Path $env:LOCALAPPDATA 'LTAC'
 if ((Test-Path (Join-Path $data 'config.json')) -or (Test-Path (Join-Path $data 'devices.json')) -or (Test-Path (Join-Path $userData 'config.json'))) { throw 'Refusing to test on a configured machine.' }
 $install = Join-Path $env:ProgramFiles 'LTAC'
 $installerPath = (Resolve-Path -LiteralPath $Installer).Path
+$legacyRun = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 function Run-Installer([string]$Path, [string]$Arguments) {
     $process = Start-Process -FilePath $Path -ArgumentList $Arguments -WindowStyle Hidden -PassThru
     if (-not $process.WaitForExit(120000)) { throw "Installer timed out: $Path" }
@@ -22,11 +25,38 @@ function Run-Installer([string]$Path, [string]$Arguments) {
     }
 }
 for ($attempt = 1; $attempt -le 2; $attempt++) {
+    if (-not (Test-Path -LiteralPath $legacyRun)) { $null = New-Item -Path $legacyRun -Force }
+    Set-ItemProperty -LiteralPath $legacyRun -Name LTAC -Value '"C:\Old Build\LTAC.exe" --background'
     Run-Installer $installerPath '/S'
     $service = Get-Service LTACPower
     if ($service.Status -ne 'Running') { throw 'Installed service is not running.' }
     if ($service.DisplayName -cne 'LTAC') { throw 'Installed service display name must be LTAC.' }
+    $updateTask = Get-ScheduledTask -TaskName 'LTAC Update'
+    if ($updateTask.State -eq 'Disabled' -or $updateTask.Principal.LogonType -ne 'ServiceAccount' -or
+        $updateTask.Principal.UserId -notin @('SYSTEM', 'NT AUTHORITY\SYSTEM', 'S-1-5-18')) {
+        throw 'The automatic update task must be enabled and run as SYSTEM.'
+    }
+    if ($updateTask.Settings.MultipleInstances -ne 'IgnoreNew' -or
+        $updateTask.Triggers.Repetition.Interval -notcontains 'PT6H' -or
+        $updateTask.Triggers.CimClass.CimClassName -notcontains 'MSFT_TaskBootTrigger') {
+        throw 'The update task must check on boot and every six hours without overlapping.'
+    }
+    # Do not contact the live update endpoint during the installer lifecycle test.
+    Disable-ScheduledTask -InputObject $updateTask | Out-Null
     $appPath = Join-Path $install 'LTAC.exe'
+    $startupTask = Get-ScheduledTask -TaskName 'LTAC Startup'
+    if ($startupTask.State -eq 'Disabled' -or $startupTask.Principal.LogonType -ne 'Group' -or
+        $startupTask.Principal.RunLevel -ne 'Limited' -or
+        $startupTask.Triggers.CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger' -or
+        $startupTask.Triggers.Delay -notin @($null, '', 'PT0S') -or $startupTask.Triggers.UserId -or
+        $startupTask.Settings.DisallowStartIfOnBatteries -or $startupTask.Settings.StopIfGoingOnBatteries -or
+        $startupTask.Settings.ExecutionTimeLimit -ne 'PT0S' -or
+        $startupTask.Actions.Execute -ne $appPath -or $startupTask.Actions.Arguments -ne '--background') {
+        throw 'The installed desktop must start in the interactive session at logon without a delay.'
+    }
+    if ((Get-Item -LiteralPath $legacyRun).GetValue('LTAC')) {
+        throw 'Installation left the legacy desktop Run entry behind.'
+    }
     $appVersion = (Get-Item -LiteralPath $appPath).VersionInfo
     if ($appVersion.ProductName -cne 'LTAC' -or $appVersion.FileDescription -cne 'LTAC' -or $appVersion.CompanyName -cne 'LTAC') { throw 'Desktop executable metadata must use LTAC.' }
     if (Test-Path -LiteralPath (Join-Path $install 'ltac-desktop.exe')) { throw 'Install left the old desktop executable behind.' }
@@ -62,4 +92,6 @@ Run-Installer (Join-Path $install 'uninstall.exe') '/S'
 $deadline = (Get-Date).AddSeconds(10)
 while ((Get-Service LTACPower -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
 if (Get-Service LTACPower -ErrorAction SilentlyContinue) { throw 'Uninstall left the service registered.' }
+if (Get-ScheduledTask -TaskName 'LTAC Update' -ErrorAction SilentlyContinue) { throw 'Uninstall left the update task registered.' }
+if (Get-ScheduledTask -TaskName 'LTAC Startup' -ErrorAction SilentlyContinue) { throw 'Uninstall left the startup task registered.' }
 Write-Output 'NSIS uninstall: service removed successfully.'

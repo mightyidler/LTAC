@@ -40,6 +40,15 @@ VIAddVersionKey "FileVersion" "${VERSION}"
   ${EndIf}
 !macroend
 
+!macro ScheduledTask ACTION
+  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Update-LTAC.ps1" -Action ${ACTION} -InstallDirectory "$INSTDIR"'
+  Pop $0
+  ${If} $0 != 0
+    SetErrorLevel 1
+    Abort "LTAC scheduled task operation failed (${ACTION}, exit $0)."
+  ${EndIf}
+!macroend
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "LTAC requires 64-bit Windows."
@@ -96,12 +105,21 @@ Function .onInstSuccess
 FunctionEnd
 
 Section "LTAC"
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/LTAC-AUTOUPDATE" $1
+  ${If} ${Errors}
+    ${If} ${FileExists} "$INSTDIR\Update-LTAC.ps1"
+      !insertmacro ScheduledTask Disable
+    ${EndIf}
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File "..\tools\Manage-Service.ps1"
   !insertmacro Service Stop
   ClearErrors
   File "..\src-tauri\target\release\LTAC.exe"
   File "..\target\release\ltac-service.exe"
+  File "..\tools\Update-LTAC.ps1"
   File "/oname=ltac-cli.exe" "..\target\release\ltac.exe"
   File "/oname=LTAC.ico" "..\resources\icons\app\icon.ico"
   File "/oname=Pretendard-OFL.txt" "..\resources\public\fonts\pretendard\OFL.txt"
@@ -123,6 +141,13 @@ Section "LTAC"
   WriteRegStr HKLM "${ARP}" "UninstallString" '$\"$INSTDIR\uninstall.exe$\"'
   WriteRegDWORD HKLM "${ARP}" "NoModify" 1
   WriteRegDWORD HKLM "${ARP}" "NoRepair" 1
+  !insertmacro ScheduledTask RegisterStartup
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/LTAC-AUTOUPDATE" $1
+  ${If} ${Errors}
+    !insertmacro ScheduledTask Register
+  ${EndIf}
   CreateShortCut "$SMPROGRAMS\LTAC.lnk" "$INSTDIR\LTAC.exe"
   CreateShortCut "$DESKTOP\LTAC.lnk" "$INSTDIR\LTAC.exe"
 SectionEnd
@@ -133,6 +158,8 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
+  !insertmacro ScheduledTask Remove
+  !insertmacro ScheduledTask RemoveStartup
   !insertmacro Service Remove
   Delete "$INSTDIR\LTAC.exe"
   Delete "$INSTDIR\ltac-service.exe"
@@ -141,11 +168,11 @@ Section "Uninstall"
   Delete "$INSTDIR\Pretendard-OFL.txt"
   Delete "$INSTDIR\GPUI-Renderer-LICENSE.txt"
   Delete "$INSTDIR\Manage-Service.ps1"
+  Delete "$INSTDIR\Update-LTAC.ps1"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$SMPROGRAMS\LTAC.lnk"
   Delete "$DESKTOP\LTAC.lnk"
   DeleteRegKey HKLM "${ARP}"
   DeleteRegKey HKLM "${LOCATION}"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "LTAC"
   RMDir "$INSTDIR"
 SectionEnd

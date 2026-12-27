@@ -4,6 +4,21 @@ mod desktop;
 mod updater;
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--stage-update") {
+        let result = match (
+            args.next(),
+            args.next().and_then(|arg| arg.into_string().ok()),
+        ) {
+            (Some(path), Some(run)) => updater::stage_for_installer(path.as_ref(), &run),
+            _ => Err(anyhow::anyhow!("Missing update staging arguments")),
+        };
+        std::process::exit(match result {
+            Ok(true) => 0,
+            Ok(false) => 2,
+            Err(_) => 1,
+        });
+    }
     let run = if std::env::args().any(|arg| arg == "--settings-ui") {
         desktop::run_settings
     } else {

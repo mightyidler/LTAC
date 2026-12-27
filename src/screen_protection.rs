@@ -38,29 +38,38 @@ pub struct InputSample {
     pub idle_ms: u32,
     pub allow_auto: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakeState {
+    Initial,
+    Suspended,
+    Automatic,
+    Interactive,
+}
+
 /// Independent reasons to suppress panel control. A display notification must
 /// never clear a session lock, suspension, or maintenance-only resume.
 pub struct SessionPolicy {
     locked: bool,
-    suspended: bool,
+    wake: WakeState,
     display_active: bool,
-    interactive: bool,
     ending: bool,
 }
 impl Default for SessionPolicy {
     fn default() -> Self {
         Self {
             locked: false,
-            suspended: false,
+            wake: WakeState::Initial,
             display_active: true,
-            interactive: true,
             ending: false,
         }
     }
 }
 impl SessionPolicy {
     pub fn allowed(&self) -> bool {
-        !self.locked && !self.suspended && self.display_active && self.interactive && !self.ending
+        !self.locked
+            && matches!(self.wake, WakeState::Initial | WakeState::Interactive)
+            && self.display_active
+            && !self.ending
     }
     pub fn apply(&mut self, event: crate::sync::Event) -> bool {
         use crate::sync::Event;
@@ -68,18 +77,19 @@ impl SessionPolicy {
             Event::SessionLocked => self.locked = true,
             Event::SessionUnlocked => {
                 self.locked = false;
-                self.interactive = true;
+                if self.wake != WakeState::Suspended {
+                    self.wake = WakeState::Interactive;
+                }
             }
             Event::DisplayOff | Event::DisplayDimmed => self.display_active = false,
             Event::DisplayOn => self.display_active = true,
-            Event::Suspend => self.suspended = true,
-            Event::ResumeAutomatic => {
-                self.suspended = false;
-                self.interactive = false;
-            }
+            Event::Suspend => self.wake = WakeState::Suspended,
+            // Windows can deliver the automatic notification after the interactive
+            // one. Only the next suspend starts a new wake cycle.
+            Event::ResumeAutomatic if self.wake == WakeState::Interactive => return false,
+            Event::ResumeAutomatic => self.wake = WakeState::Automatic,
             Event::ResumeInteractive => {
-                self.suspended = false;
-                self.interactive = true;
+                self.wake = WakeState::Interactive;
                 self.display_active = true;
             }
             Event::SessionEnding => self.ending = true,
@@ -306,6 +316,42 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn late_automatic_resume_does_not_disable_the_screen_shortcut() {
+        use crate::sync::Event::*;
+        for events in [
+            [ResumeInteractive, DisplayOn, ResumeAutomatic],
+            [ResumeInteractive, ResumeAutomatic, DisplayOn],
+            [ResumeAutomatic, ResumeInteractive, DisplayOn],
+        ] {
+            let mut session = SessionPolicy::default();
+            session.apply(Suspend);
+            session.apply(DisplayOff);
+            for event in events {
+                session.apply(event);
+            }
+            let policy = Policy {
+                enabled: true,
+                allowed: session.allowed(),
+                shortcut_enabled: true,
+                timeout_seconds: 60,
+            };
+            assert_eq!(
+                Sampler::default().update(policy, None, true, 0),
+                Some(Signal::Toggle),
+                "{events:?}"
+            );
+            session.apply(Suspend);
+            session.apply(ResumeAutomatic);
+            session.apply(DisplayOn);
+            assert!(
+                !session.allowed(),
+                "A new maintenance wake must stay blocked"
+            );
+        }
+    }
+
     #[test]
     fn display_notifications_do_not_override_lock_suspend_or_maintenance_resume() {
         use crate::sync::Event;

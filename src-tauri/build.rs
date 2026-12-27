@@ -17,11 +17,15 @@ fn main() {
 
 fn build_taskbar_extension(out: &std::path::Path) {
     println!("cargo:rerun-if-changed=native/taskbar.cpp");
+    println!("cargo:rerun-if-changed=native/taskbar.def");
     let compiler = cc::Build::new().cpp(true).get_compiler();
     let mut command = compiler.to_command();
     command.current_dir(out);
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("native/taskbar.cpp");
+    let exports = source.with_extension("def");
     if compiler.is_like_msvc() {
+        let mut export_option = std::ffi::OsString::from("/DEF:");
+        export_option.push(&exports);
         command
             .args([
                 "/std:c++17",
@@ -38,7 +42,8 @@ fn build_taskbar_extension(out: &std::path::Path) {
                 "oleaut32.lib",
                 "uuid.lib",
                 "runtimeobject.lib",
-            ]);
+            ])
+            .arg(export_option);
     } else {
         command
             .args([
@@ -49,6 +54,7 @@ fn build_taskbar_extension(out: &std::path::Path) {
                 "LtacTaskbarExtension.dll",
             ])
             .arg(source)
+            .arg(exports)
             .args([
                 "-luser32",
                 "-lole32",

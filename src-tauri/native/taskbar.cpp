@@ -383,7 +383,7 @@ public:
 };
 }
 
-extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** result) {
+extern "C" HRESULT WINAPI DllGetClassObject(REFCLSID clsid, REFIID iid, void** result) {
     if (clsid != SiteClass) return CLASS_E_CLASSNOTAVAILABLE;
     ComPtr<Factory> factory;
     factory.Attach(new (std::nothrow) Factory);
@@ -391,4 +391,4 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DllGetClassObject(REFCLSID clsid
 }
 
 // XAML owns the watcher and its UI callbacks for the Explorer session.
-extern "C" __declspec(dllexport) HRESULT WINAPI DllCanUnloadNow() { return S_FALSE; }
+extern "C" HRESULT WINAPI DllCanUnloadNow() { return S_FALSE; }

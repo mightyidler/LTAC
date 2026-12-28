@@ -71,19 +71,38 @@ pub fn completed_update() -> bool {
     })
 }
 
+fn append_chunk(bytes: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<()> {
+    ensure!(
+        chunk.len() <= limit.saturating_sub(bytes.len()),
+        "Update response too large"
+    );
+    bytes.try_reserve(chunk.len())?;
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn download(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    ensure!(
+        response
+            .content_length()
+            .is_none_or(|size| size <= limit as u64),
+        "Update response too large"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        append_chunk(&mut bytes, &chunk, limit)?;
+    }
+    Ok(bytes)
+}
+
 async fn stage(path: &Path, installing: impl FnOnce()) -> Result<bool> {
     let (endpoint, key) = config()?;
     let client = reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(90))
         .build()?;
-    let release: Release = client
-        .get(endpoint)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let metadata = client.get(endpoint).send().await?.error_for_status()?;
+    let release: Release = serde_json::from_slice(&download(metadata, 1024 * 1024).await?)?;
     let version = Version::parse(&release.version)?;
     if version <= Version::parse(env!("CARGO_PKG_VERSION"))? {
         return Ok(false);
@@ -97,13 +116,8 @@ async fn stage(path: &Path, installing: impl FnOnce()) -> Result<bool> {
     );
     let signature = Signature::decode(&decode(&target.signature)?)?;
     installing();
-    let bytes = client
-        .get(target.url)
-        .send()
-        .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
+    let installer = client.get(target.url).send().await?.error_for_status()?;
+    let bytes = download(installer, 128 * 1024 * 1024).await?;
     key.verify(&bytes, &signature, true)?;
     ensure!(
         signature
@@ -210,6 +224,15 @@ pub async fn request(installing: impl FnOnce()) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chunked_download_obeys_limit_even_without_content_length() {
+        let mut bytes = Vec::new();
+        append_chunk(&mut bytes, b"abc", 4).unwrap();
+        append_chunk(&mut bytes, b"d", 4).unwrap();
+        assert!(append_chunk(&mut bytes, b"e", 4).is_err());
+        assert_eq!(bytes, b"abcd");
+    }
+
     #[test]
     fn published_format_matches_release_configuration() {
         let (url, _) = config().unwrap();

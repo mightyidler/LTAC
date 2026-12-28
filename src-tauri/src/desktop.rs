@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[path = "desktop_events.rs"]
+mod desktop_events;
 #[path = "game_background.rs"]
 mod game_background;
 #[path = "game_icons.rs"]
@@ -87,7 +89,7 @@ pub struct Snapshot {
     game_background: game_background::Settings,
     game_background_error: bool,
     taskbar_enabled: bool,
-    taskbar_error: bool,
+    taskbar_issue: Option<taskbar::Issue>,
     update_status: panel_ipc::UpdateStatus,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -96,7 +98,7 @@ struct Choice {
     name: String,
     model: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Preferences {
     automatic: bool,
@@ -224,17 +226,29 @@ fn apply_config(s: &mut Snapshot, config: &Config) {
 fn preferences_path(config: &Path) -> PathBuf {
     config.with_file_name("desktop.json")
 }
-fn save_preferences(config: &Path, automatic: bool) -> Result<()> {
+fn load_preferences(config: &Path) -> Result<Option<Preferences>> {
     let path = preferences_path(config);
-    let mut preferences: Preferences = fs::read(&path)
-        .ok()
-        .and_then(|data| serde_json::from_slice(&data).ok())
-        .unwrap_or_default();
+    match fs::read(&path) {
+        Ok(data) => serde_json::from_slice(&data)
+            .map(Some)
+            .context("Invalid desktop.json"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("Cannot read desktop.json"),
+    }
+}
+fn save_preferences(config: &Path, automatic: bool) -> Result<()> {
+    let mut preferences = load_preferences(config)?.unwrap_or_default();
     preferences.automatic = automatic;
-    write_preferences(config, &preferences)
+    write_json(&preferences_path(config), &preferences)
 }
 fn write_preferences(config: &Path, preferences: &Preferences) -> Result<()> {
-    write_json(&preferences_path(config), preferences)
+    // A stopped watcher or paused service reports automatic=false. Only an
+    // explicit automatic-sync change should persist that as user intent.
+    let mut updated = preferences.clone();
+    if let Some(saved) = load_preferences(config)? {
+        updated.automatic = saved.automatic;
+    }
+    write_json(&preferences_path(config), &updated)
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -251,6 +265,7 @@ fn initial_view(
     autostart: bool,
     service_mode: bool,
 ) -> Result<(Snapshot, Preferences)> {
+    let saved_preferences = load_preferences(path)?;
     let legacy = Config::load(path).ok();
     let mut saved = ui::configs(path)?;
     if saved.is_empty()
@@ -261,11 +276,8 @@ fn initial_view(
     }
     // Persist the first launch even if the user closes before registering a TV.
     // Existing preferences also identify returning users of older releases.
-    let first_run = !preferences_path(path).exists();
-    let preferences: Preferences = fs::read(preferences_path(path))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let first_run = saved_preferences.is_none();
+    let preferences = saved_preferences.unwrap_or_default();
     if first_run {
         save_preferences(path, preferences.automatic)?;
     }
@@ -302,7 +314,7 @@ fn initial_view(
         screen_shortcut: preferences.screen_shortcut.clone(),
         game_background: preferences.game_background.clone(),
         taskbar_enabled: preferences.taskbar_enabled,
-        taskbar_error: false,
+        taskbar_issue: None,
         game_background_error: false,
         update_status: panel_ipc::UpdateStatus::Idle,
     };
@@ -438,7 +450,6 @@ async fn start_watcher(state: &Desktop, app: &Backend, initial: Option<Initial>)
     let journal = state.journal.clone();
     let view = state.view.clone();
     let handle = app.clone();
-    let path = state.path.clone();
     let (sender, receiver) = ltac::sync::notice_channel();
     {
         let mut route = state
@@ -509,7 +520,6 @@ async fn start_watcher(state: &Desktop, app: &Backend, initial: Option<Initial>)
         if let Err(error) = result {
             let mut journal = journal;
             let _ = journal.record("desktop_sync_failed", json!({"error":format!("{error:#}")}));
-            let _ = save_preferences(&path, false);
             update(&view, &handle, |s| {
                 s.automatic = false;
                 s.busy = false;
@@ -586,8 +596,9 @@ async fn do_automatic(
         .operation
         .try_lock()
         .map_err(|_| "다른 작업을 처리 중입니다.".to_owned())?;
+    let before = read(state)?;
     if state.service_mode {
-        let previous = read(state)?.automatic;
+        let previous = before.automatic;
         let remote = ltac::service_ipc::request(ltac::service_ipc::Request::Automatic { enabled })
             .await
             .map_err(|e| e.to_string())?;
@@ -606,18 +617,28 @@ async fn do_automatic(
     }
     stop_watcher(state).await;
     update(&state.view, app, |s| s.automatic = enabled);
-    if (enabled || read(state)?.screen_enabled)
-        && let Err(error) = start_watcher(state, app, None).await
-    {
-        fail(state, app, &format!("자동 동기화: {error:#}"));
-        update(&state.view, app, |s| s.automatic = false);
-        let _ = save_preferences(&state.path, false);
-        return Ok(());
+    let result: Result<()> = async {
+        if enabled || (before.screen_enabled && before.configured) {
+            start_watcher(state, app, None).await?;
+        }
+        save_preferences(&state.path, enabled)
     }
-    if let Err(error) = save_preferences(&state.path, enabled) {
+    .await;
+    if let Err(error) = result {
         stop_watcher(state).await;
-        update(&state.view, app, |s| s.automatic = false);
-        fail(state, app, &format!("자동 동기화 설정 저장: {error:#}"));
+        update(&state.view, app, |s| s.automatic = before.automatic);
+        if before.configured
+            && (before.automatic || before.screen_enabled)
+            && let Err(restore) = start_watcher(state, app, None).await
+        {
+            fail(
+                state,
+                app,
+                &format!("자동 동기화: {error:#} / 복구 실패: {restore:#}"),
+            );
+            return Ok(());
+        }
+        fail(state, app, &format!("자동 동기화: {error:#}"));
     } else {
         update(&state.view, app, |s| {
             s.automatic = enabled;
@@ -762,9 +783,8 @@ async fn pair_tv(
     let automatic = if previous.configured {
         previous.automatic
     } else {
-        fs::read(preferences_path(&state.path))
-            .ok()
-            .and_then(|data| serde_json::from_slice::<Preferences>(&data).ok())
+        load_preferences(&state.path)
+            .map_err(|error| error.to_string())?
             .unwrap_or_default()
             .automatic
     };
@@ -863,11 +883,9 @@ async fn resume_automatic(state: &Desktop, app: &Backend, enabled: bool) {
                 enabled: false,
             })
             .await;
-            let _ = save_preferences(&state.path, false);
             fail(state, app, &format!("서비스 설정 반영: {error:#}"));
             update(&state.view, app, |s| s.automatic = false);
         } else {
-            let _ = save_preferences(&state.path, enabled);
             update(&state.view, app, |s| s.automatic = enabled);
         }
         return;
@@ -880,14 +898,6 @@ async fn resume_automatic(state: &Desktop, app: &Backend, enabled: bool) {
     {
         fail(state, app, &format!("자동 동기화 재개: {error:#}"));
         update(&state.view, app, |s| s.automatic = false);
-        let _ = save_preferences(&state.path, false);
-        return;
-    }
-    update(&state.view, app, |s| s.automatic = enabled);
-    if let Err(error) = save_preferences(&state.path, enabled) {
-        stop_watcher(state).await;
-        update(&state.view, app, |s| s.automatic = false);
-        fail(state, app, &format!("동기화 설정 저장: {error:#}"));
     }
 }
 fn apply_service(state: &Desktop, app: &Backend, remote: ltac::service_ipc::Snapshot) {
@@ -1031,7 +1041,9 @@ fn setup(app: &Backend) -> Result<Arc<Desktop>> {
     if preferences.taskbar_enabled {
         match taskbar::Monitor::start(app.clone()) {
             Ok(monitor) => *desktop.taskbar.lock().unwrap() = Some(monitor),
-            Err(_) => update(&desktop.view, app, |s| s.taskbar_error = true),
+            Err(_) => update(&desktop.view, app, |s| {
+                s.taskbar_issue = Some(taskbar::Issue::Unavailable)
+            }),
         }
     }
     screen::start(app.clone(), screen_toggles);
@@ -1216,7 +1228,6 @@ fn setup(app: &Backend) -> Result<Arc<Desktop>> {
         if read(&state).is_ok_and(|s| s.automatic || s.screen_enabled)
             && let Err(error) = start_watcher(&state, &handle, None).await
         {
-            let _ = save_preferences(&state.path, false);
             update(&state.view, &handle, |s| s.automatic = false);
             fail(&state, &handle, &format!("자동 동기화: {error:#}"));
         }
@@ -1346,6 +1357,38 @@ mod startup_tests {
             broadcast: "192.0.2.255".parse().unwrap(),
             transport: ltac::config::Transport::Auto,
         }
+    }
+
+    #[test]
+    fn unrelated_setting_changes_preserve_sync_intent_across_runtime_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for enabled in [true, false] {
+            save_preferences(&path, enabled).unwrap();
+            write_preferences(
+                &path,
+                &Preferences {
+                    automatic: !enabled,
+                    screen_enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let saved = load_preferences(&path).unwrap().unwrap();
+            assert_eq!(saved.automatic, enabled);
+            assert!(saved.screen_enabled);
+        }
+    }
+
+    #[test]
+    fn invalid_preferences_never_enable_defaults_or_overwrite_saved_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let broken = br#"{"automatic":false,"keep_tv_on":true,"#;
+        fs::write(preferences_path(&path), broken).unwrap();
+        assert!(initial_view(&path, true, true).is_err());
+        assert!(save_preferences(&path, true).is_err());
+        assert_eq!(fs::read(preferences_path(&path)).unwrap(), broken);
     }
 
     #[test]

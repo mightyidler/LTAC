@@ -148,6 +148,7 @@ impl Fleet {
     fn clear_sessions(&mut self) {
         for device in &mut self.0 {
             device.session = None;
+            device.panel.disconnected();
         }
     }
     fn cancel_sessions(&mut self) {
@@ -155,6 +156,7 @@ impl Fleet {
             if device.io_started {
                 device.session = None;
                 device.panel.invalidate();
+                device.io_started = false;
             }
         }
     }
@@ -192,8 +194,8 @@ impl Fleet {
             let initial_power = initial.power.clone();
             async move {
                 sleep(work.delay).await;
-                device.io_started = true;
                 if let Kind::Screen(signal) = work.kind {
+                    device.io_started = true;
                     let result = device
                         .panel
                         .apply(signal, &device.config, &mut device.session, &mut journal)
@@ -201,7 +203,11 @@ impl Fleet {
                     device.io_started = false;
                     return result.map(|_| initial_power);
                 }
-                device.panel.invalidate();
+                // A read-only status query on the same socket must preserve
+                // our right to restore a panel blanked by LTAC.
+                if !matches!(work.kind, Kind::Refresh) || device.session.is_none() {
+                    device.panel.invalidate();
+                }
                 if matches!(work.kind, Kind::On) {
                     anyhow::ensure!(!crate::lifecycle::is_ending(), "Windows session is ending");
                     device.off_attempted.store(false, Ordering::Release);
@@ -212,6 +218,7 @@ impl Fleet {
                     }
                     return Ok("off_requested".to_owned());
                 }
+                device.io_started = true;
                 let result = perform(
                     work,
                     &mut device.config,
@@ -227,6 +234,11 @@ impl Fleet {
                 }
                 if result.is_err() {
                     device.session = None;
+                    device.panel.disconnected();
+                } else if matches!(work.kind, Kind::Refresh)
+                    && snapshot(&local_view)?.power != "screen_off"
+                {
+                    device.panel = Default::default();
                 }
                 if result.is_ok() && matches!(work.kind, Kind::On) {
                     device.panel = Default::default();
@@ -715,6 +727,9 @@ fn timestamp() -> u64 {
 }
 
 fn current_target(state: &State) -> Target {
+    if !state.can_wake() {
+        return Target::Off;
+    }
     match CONSOLE_DISPLAY.load(Ordering::Acquire) {
         0 => Target::Off,
         1 | 2 => Target::On,
@@ -877,6 +892,27 @@ fn event_work(
         None
     };
     (work, notice.suspend_ack)
+}
+
+fn panel_after_refresh(signal: crate::screen_protection::Signal) -> bool {
+    use crate::screen_protection::Signal;
+    // Never replay a request to blank the TV after a slow status check.
+    matches!(
+        signal,
+        Signal::Active | Signal::Disabled | Signal::Inhibited
+    )
+}
+
+fn panel_blocked(
+    request: &Request,
+    session: &crate::screen_protection::SessionPolicy,
+    state: &State,
+) -> bool {
+    matches!(request, Request::ScreenProtection { signal, .. } if *signal != crate::screen_protection::Signal::Disabled)
+        && (!session.allowed()
+            || state.is_ending()
+            || state.desired_target() == Some(Target::Off)
+            || crate::lifecycle::is_ending())
 }
 
 fn command_work(
@@ -1140,6 +1176,8 @@ async fn run() -> Result<()> {
             let wake_available = fleet.wake_available();
             let active_fingerprint = fleet.fingerprint()?;
             let mut followers = Vec::new();
+            let mut after_refresh: Option<Envelope> = None;
+            let mut invalidate_panels = false;
             let completed = {
                 let operation = fleet.perform(&current, &action_log, &view);
                 tokio::pin!(operation);
@@ -1161,6 +1199,7 @@ async fn run() -> Result<()> {
                         notice = events.recv() => {
                             let notice = notice.context("Service events closed")?;
                             screen_session.apply(notice.event);
+                            invalidate_panels |= !screen_session.allowed();
                             let panel_cancel = matches!(current.kind, Kind::Screen(_)) && !screen_session.allowed();
                             let _ = journal.record("windows_event", json!({"event":notice.event}));
                             let (next, ack) = event_work(notice, &mut state, settings.automatic && !fleet_empty, &view, *shutdown.borrow() != ShutdownPhase::Cancel);
@@ -1177,8 +1216,22 @@ async fn run() -> Result<()> {
                                     Some(false) => {}
                                 }
                             }
-                            if matches!(envelope.request, Request::ScreenProtection { .. }) && !matches!(current.kind, Kind::Screen(_)) {
-                                let _ = envelope.reply.send(Response { snapshot: snapshot(&view)?, error: Some("Power control has priority over panel control".into()) });
+                            if panel_blocked(&envelope.request, &screen_session, &state) {
+                                let _ = envelope.reply.send(Response { snapshot: snapshot(&view)?, error: None });
+                                continue;
+                            }
+                            if let Request::ScreenProtection { signal, .. } = envelope.request
+                                && !matches!(current.kind, Kind::Screen(_)) {
+                                if let Some(old) = after_refresh.take() {
+                                    let _ = old.reply.send(Response { snapshot: snapshot(&view)?, error: None });
+                                }
+                                if current.kind == Kind::Refresh && panel_after_refresh(signal) {
+                                    after_refresh = Some(envelope);
+                                } else {
+                                    // A power transition already invalidates all panel ownership.
+                                    let error = (!panel_after_refresh(signal)).then(|| "Power control has priority over panel control".into());
+                                    let _ = envelope.reply.send(Response { snapshot: snapshot(&view)?, error });
+                                }
                                 continue;
                             }
                             if let Request::Configure { devices } = &envelope.request {
@@ -1213,7 +1266,8 @@ async fn run() -> Result<()> {
                                 work = Some(Work::target(target, true));
                                 break None;
                             }
-                            if was_protected != settings.keep_tv_on && current.check_input && matches!(current.kind, Kind::Off) {
+                            // Never downgrade an in-flight protected OFF to an unchecked one.
+                            if !was_protected && settings.keep_tv_on && current.check_input && matches!(current.kind, Kind::Off) {
                                 work = Some(Work::target(Target::Off, current.urgent));
                                 break None;
                             }
@@ -1228,6 +1282,7 @@ async fn run() -> Result<()> {
                 let _ = ack.try_send(());
             }
             edit(&view, |s| s.busy = false);
+            let finished = completed.is_some();
             if let Some(result) = completed {
                 let error = result.err().map(|e| format!("{e:#}"));
                 let _ = journal.record("service_action_finished", json!({"success":error.is_none(), "error":error, "off_may_have_been_sent":off_attempted}));
@@ -1276,6 +1331,24 @@ async fn run() -> Result<()> {
                 // Preserve sockets for work cancelled before its I/O started.
                 fleet.cancel_sessions();
             }
+            if invalidate_panels || !screen_session.allowed() {
+                for device in &mut fleet.0 {
+                    device.panel.invalidate();
+                }
+            }
+            if let Some(envelope) = after_refresh {
+                if finished
+                    && !invalidate_panels
+                    && !panel_blocked(&envelope.request, &screen_session, &state)
+                {
+                    work = command_work(envelope, &mut settings, &view, false);
+                } else {
+                    let _ = envelope.reply.send(Response {
+                        snapshot: snapshot(&view)?,
+                        error: None,
+                    });
+                }
+            }
             continue;
         }
         tokio::select! {
@@ -1320,7 +1393,7 @@ async fn run() -> Result<()> {
                         Some(false) => {}
                     }
                 }
-                if matches!(envelope.request, Request::ScreenProtection { signal, .. } if signal != crate::screen_protection::Signal::Disabled) && (!screen_session.allowed() || state.is_ending() || state.desired_target() == Some(Target::Off) || crate::lifecycle::is_ending()) {
+                if panel_blocked(&envelope.request, &screen_session, &state) {
                     let _ = envelope.reply.send(Response { snapshot: snapshot(&view)?, error: None });
                     continue;
                 }
@@ -1335,10 +1408,7 @@ async fn run() -> Result<()> {
                 let was_auto = settings.automatic;
                 work = command_work(envelope, &mut settings, &view, false);
                 if !was_auto && settings.automatic && !fleet.0.is_empty() {
-                    let target = match CONSOLE_DISPLAY.load(Ordering::Acquire) {
-                        0 => Target::Off, 1 | 2 => Target::On,
-                        _ => state.desired_target().unwrap_or(Target::On),
-                    };
+                    let target = current_target(&state);
                     state.set_desired(target);
                     work = Some(Work::target(target, true));
                 }
@@ -2454,6 +2524,43 @@ mod tests {
         assert!(matches!(work.unwrap().kind, Kind::On));
     }
 
+    #[test]
+    fn reconfiguration_cannot_wake_during_suspend_or_shutdown() {
+        for event in [Event::Suspend, Event::SessionEnding] {
+            let mut state = State::default();
+            state.apply(event);
+            state.set_desired(Target::On);
+            assert_eq!(current_target(&state), Target::Off);
+        }
+    }
+
+    #[test]
+    fn only_wake_and_cleanup_can_wait_for_refresh() {
+        use crate::screen_protection::Signal;
+        assert!(panel_after_refresh(Signal::Active));
+        assert!(panel_after_refresh(Signal::Disabled));
+        assert!(!panel_after_refresh(Signal::Idle));
+        assert!(!panel_after_refresh(Signal::Toggle));
+    }
+
+    #[test]
+    fn panel_requests_respect_off_and_lock_but_allow_cleanup() {
+        use crate::screen_protection::{SessionPolicy, Signal};
+        let mut session = SessionPolicy::default();
+        let mut state = State::default();
+        let request = |signal| Request::ScreenProtection {
+            signal,
+            sequence: 1,
+            source: 1,
+        };
+        state.set_desired(Target::Off);
+        assert!(panel_blocked(&request(Signal::Toggle), &session, &state));
+        state.set_desired(Target::On);
+        session.apply(Event::SessionLocked);
+        assert!(panel_blocked(&request(Signal::Active), &session, &state));
+        assert!(!panel_blocked(&request(Signal::Disabled), &session, &state));
+    }
+
     #[tokio::test]
     async fn panel_failure_is_independent_and_successful_devices_keep_their_owned_session() {
         use crate::screen_protection::{Mode, Signal};
@@ -2486,6 +2593,7 @@ mod tests {
                 }
                 if index == 1 {
                     for (uri, payload) in [
+                        (crate::ssap::POWER_STATE, json!({"state":"Screen Off"})),
                         (crate::ssap::POWER_STATE, json!({"state":"Screen Off"})),
                         (
                             crate::ssap::FOREGROUND_APP,
@@ -2521,9 +2629,14 @@ mod tests {
         assert_eq!(fleet.0[1].panel.mode, Mode::AutoScreenOff);
         assert!(fleet.0[1].session.is_some());
         fleet.perform(&work, &journal, &view).await.unwrap();
+        // Keep only the connected TV so Refresh never opens a real connection.
+        fleet.0.remove(0);
+        work.kind = Kind::Refresh;
+        fleet.perform(&work, &journal, &view).await.unwrap();
+        assert_eq!(fleet.0[0].panel.mode, Mode::AutoScreenOff);
         work.kind = Kind::Screen(Signal::Active);
         fleet.perform(&work, &journal, &view).await.unwrap();
-        assert_eq!(fleet.0[1].panel.mode, Mode::Idle);
+        assert_eq!(fleet.0[0].panel.mode, Mode::Idle);
         fleet.clear_sessions();
         for remote in remotes {
             remote.await.unwrap();

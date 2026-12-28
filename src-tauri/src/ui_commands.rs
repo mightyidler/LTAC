@@ -12,9 +12,11 @@ pub(super) struct SavedDevice {
 
 pub(super) fn configs(path: &Path) -> Result<Vec<Config>> {
     let folder = path.with_file_name("devices");
-    let mut paths = if folder.exists() {
+    let mut paths = if folder.try_exists()? {
         fs::read_dir(folder)?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
             .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
             .collect::<Vec<_>>()
     } else {
@@ -175,8 +177,11 @@ pub(super) async fn publish_hdmi_config(
         let remote =
             ltac::service_ipc::request(ltac::service_ipc::Request::Configure { devices }).await?;
         apply_service(state, app, remote);
-    } else if automatic && read(state).map_err(anyhow::Error::msg)?.configured {
-        start_watcher(state, app, None).await?;
+    } else {
+        let snapshot = read(state).map_err(anyhow::Error::msg)?;
+        if snapshot.configured && (automatic || snapshot.screen_enabled) {
+            start_watcher(state, app, None).await?;
+        }
     }
     Ok(())
 }
@@ -221,6 +226,30 @@ pub(super) async fn set_device_hdmi(
     Ok(())
 }
 
+// Device and CLI configuration are individually atomic. Roll back the device
+// file if the second operation fails, before resuming synchronization.
+fn update_device_files(
+    previous: &Config,
+    updated: Option<&Config>,
+    sync_legacy: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let path = previous
+        .source_path
+        .as_deref()
+        .context("Missing device path")?;
+    match updated {
+        Some(config) => config.save(path)?,
+        None => fs::remove_file(path)?,
+    }
+    if let Err(error) = sync_legacy() {
+        previous
+            .save(path)
+            .with_context(|| format!("Rollback after {error:#}"))?;
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub(super) async fn edit_device(
     state: Arc<Desktop>,
     app: Backend,
@@ -232,8 +261,10 @@ pub(super) async fn edit_device(
         .operation
         .try_lock()
         .map_err(|_| "다른 작업을 처리 중입니다.")?;
+    let automatic = read(&state)?.automatic;
+    let mut paused = false;
     let result: Result<()> = async {
-        let mut config = configs(&state.path)?
+        let previous = configs(&state.path)?
             .into_iter()
             .find(|c| {
                 c.source_path
@@ -242,6 +273,7 @@ pub(super) async fn edit_device(
                     .is_some_and(|stem| stem == id.as_str())
             })
             .context("기기를 찾을 수 없어요.")?;
+        let mut config = previous.clone();
         let previous_ip = config.ip;
         config.ip = ip.parse().context("IP 주소를 확인해주세요.")?;
         config.broadcast = discovery::routed_broadcast(config.ip)?;
@@ -261,25 +293,27 @@ pub(super) async fn edit_device(
                 .any(|other| other.ip == config.ip && other.source_path != config.source_path),
             "이미 연결된 TV의 IP 주소입니다."
         );
-        let automatic = read(&state).unwrap().automatic;
+        let active = !state.path.try_exists()? || Config::load(&state.path)?.ip == previous_ip;
         pause_devices(&state).await?;
-        config.save(config.source_path.as_ref().context("Missing device path")?)?;
-        // Keep the legacy config synchronized for CLI/service interoperability.
-        let active = Config::load(&state.path)?;
-        if active.ip == previous_ip {
-            config.save(&state.path)?;
+        paused = true;
+        update_device_files(&previous, Some(&config), || {
+            if active {
+                config.save(&state.path)?;
+            }
+            Ok(())
+        })?;
+        if active {
             update(&state.view, &app, |s| apply_config(s, &config));
         }
         refresh_devices(&state, &app)?;
         update(&state.view, &app, |s| s.error = None);
-        resume_automatic(&state, &app, automatic).await;
         Ok(())
     }
     .await;
+    if paused {
+        resume_automatic(&state, &app, automatic).await;
+    }
     if let Err(error) = result {
-        let _ = pause_devices(&state).await;
-        let _ = save_preferences(&state.path, false);
-        update(&state.view, &app, |s| s.automatic = false);
         fail(&state, &app, &format!("edit device: {error:#}"));
     }
     Ok(())
@@ -294,29 +328,30 @@ pub(super) async fn remove_device(
         .operation
         .try_lock()
         .map_err(|_| "다른 작업을 처리 중입니다.")?;
+    let automatic = read(&state)?.automatic;
+    let mut paused = false;
     let result: Result<()> = async {
-        let all = configs(&state.path)?;
-        let config = all
+        let mut remaining = configs(&state.path)?;
+        let index = remaining
             .iter()
-            .find(|c| {
+            .position(|c| {
                 c.source_path
                     .as_ref()
                     .and_then(|p| p.file_stem())
                     .is_some_and(|stem| stem == id.as_str())
             })
             .context("기기를 찾을 수 없어요.")?;
-        let automatic = read(&state).unwrap().automatic;
+        let config = remaining.remove(index);
         pause_devices(&state).await?;
-        fs::remove_file(config.source_path.as_ref().context("Missing device path")?)?;
-        let remaining = configs(&state.path)?;
-        if let Some(next) = remaining.first() {
-            next.save(&state.path)?;
-        } else {
-            if state.path.exists() {
+        paused = true;
+        update_device_files(&config, None, || {
+            if let Some(next) = remaining.first() {
+                next.save(&state.path)?;
+            } else if state.path.try_exists()? {
                 fs::remove_file(&state.path)?;
             }
-            save_preferences(&state.path, automatic)?;
-        }
+            Ok(())
+        })?;
         refresh_devices(&state, &app)?;
         update(&state.view, &app, |s| {
             if let Some(next) = remaining.first() {
@@ -332,14 +367,13 @@ pub(super) async fn remove_device(
             s.automatic = automatic;
             s.error = None;
         });
-        resume_automatic(&state, &app, automatic).await;
         Ok(())
     }
     .await;
+    if paused {
+        resume_automatic(&state, &app, automatic).await;
+    }
     if let Err(error) = result {
-        let _ = pause_devices(&state).await;
-        let _ = save_preferences(&state.path, false);
-        update(&state.view, &app, |s| s.automatic = false);
         fail(&state, &app, &format!("remove device: {error:#}"));
     }
     Ok(())
@@ -360,8 +394,16 @@ pub(super) struct Hotkey {
     worker: std::sync::Mutex<Option<HotkeyWorker>>,
 }
 
+const HOTKEY_CHANGE: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+fn matches_hotkey(id: usize, data: isize, registered: Option<(u32, u32)>) -> bool {
+    let modifiers =
+        data as u32 & 0xffff & !windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT;
+    id == 1 && registered == Some((modifiers, data as u32 >> 16))
+}
+
 struct HotkeyWorker {
-    sender: mpsc::SyncSender<HotkeyRequest>,
+    pending: Arc<std::sync::Mutex<Option<HotkeyRequest>>>,
     thread_id: u32,
     thread: Option<std::thread::JoinHandle<()>>,
     shortcut: bool,
@@ -423,7 +465,8 @@ impl Hotkey {
 
 impl HotkeyWorker {
     fn start(app: Backend, screen: bool, activity: Option<Arc<screen_input::Activity>>) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<HotkeyRequest>(1);
+        let pending = Arc::new(std::sync::Mutex::new(None::<HotkeyRequest>));
+        let mailbox = pending.clone();
         let (ready, started) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || {
             use windows_sys::Win32::UI::{
@@ -441,7 +484,7 @@ impl HotkeyWorker {
 
             let mut raw = screen_input::Registration::default();
             while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
-                if ltac::lifecycle::is_ending() {
+                if ltac::lifecycle::is_ending() || Arc::strong_count(&mailbox) == 1 {
                     break;
                 }
                 if message.message == windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT {
@@ -456,7 +499,12 @@ impl HotkeyWorker {
                     };
                     continue;
                 }
-                while let Ok((command, reply)) = receiver.try_recv() {
+                if message.message == HOTKEY_CHANGE {
+                    let Some((command, reply)) =
+                        mailbox.lock().ok().and_then(|mut slot| slot.take())
+                    else {
+                        continue;
+                    };
                     let shortcut = match command {
                         HotkeyCommand::Shortcut(shortcut) => shortcut,
                         HotkeyCommand::TrackInput(enabled) => {
@@ -528,7 +576,10 @@ impl HotkeyWorker {
                         });
                     let _ = reply.send(result);
                 }
-                if message.message == WM_HOTKEY && active {
+                if message.message == WM_HOTKEY
+                    && active
+                    && matches_hotkey(message.wParam, message.lParam, previous)
+                {
                     if screen {
                         let Some(state) = app.try_state() else {
                             continue;
@@ -555,7 +606,7 @@ impl HotkeyWorker {
         });
         let thread_id = started.recv().unwrap_or(0);
         Self {
-            sender,
+            pending,
             thread_id,
             thread: Some(thread),
             shortcut: false,
@@ -565,14 +616,14 @@ impl HotkeyWorker {
 
     fn request(&self, command: HotkeyCommand) -> std::result::Result<(), String> {
         let (reply, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .try_send((command, reply))
-            .map_err(|_| "단축키를 등록하지 못했어요.")?;
+        // The outer worker lock serializes callers. Publish the command only
+        // after the wake-up was posted, and withdraw it if still queued on timeout.
+        let mut slot = self.pending.lock().map_err(|e| e.to_string())?;
         if self.thread_id == 0
             || unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                     self.thread_id,
-                    windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                    HOTKEY_CHANGE,
                     0,
                     0,
                 )
@@ -580,27 +631,54 @@ impl HotkeyWorker {
         {
             return Err("단축키를 등록하지 못했어요.".into());
         }
-        receiver
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "단축키 등록 시간이 초과되었어요.")?
+        *slot = Some((command, reply));
+        drop(slot);
+        receiver.recv_timeout(Duration::from_secs(2)).map_err(|_| {
+            if let Ok(mut slot) = self.pending.lock() {
+                slot.take();
+            }
+            "단축키 등록 시간이 초과되었어요.".to_owned()
+        })?
     }
 }
 impl Drop for HotkeyWorker {
     fn drop(&mut self) {
-        if self.thread_id != 0 {
-            unsafe {
+        if self.thread_id != 0
+            && unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
                     self.thread_id,
                     windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT,
                     0,
                     0,
-                );
-            }
+                )
+            } == 0
+        {
+            // A full queue cannot accept WM_QUIT. The worker observes the
+            // dropped mailbox owner on its next message.
+            return;
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+#[test]
+fn stale_hotkey_messages_cannot_trigger_the_new_sleep_shortcut() {
+    let registered = Some((2, 65));
+    assert!(matches_hotkey(1, (65 << 16) | 2, registered));
+    assert!(!matches_hotkey(1, (66 << 16) | 2, registered));
+    assert!(!matches_hotkey(1, (65 << 16) | 1, registered));
+    assert!(!matches_hotkey(2, (65 << 16) | 2, registered));
+    let worker = HotkeyWorker {
+        pending: Default::default(),
+        thread_id: 0,
+        thread: None,
+        shortcut: false,
+        tracking: false,
+    };
+    assert!(worker.request(HotkeyCommand::TrackInput(true)).is_err());
+    assert!(worker.pending.lock().unwrap().is_none());
 }
 
 #[test]
@@ -1050,8 +1128,10 @@ pub(super) async fn set_keep_tv_on(
                 },
             )
             .await;
-        } else if previous.automatic && previous.configured {
-            resume_automatic(&state, &app, true).await;
+        } else if (previous.automatic || previous.screen_enabled) && previous.configured {
+            start_watcher(&state, &app, None)
+                .await
+                .map_err(|e| format!("{error:#} / {e:#}"))?;
         }
         return Err(error.to_string());
     }
@@ -1095,23 +1175,12 @@ pub(super) async fn set_shortcut(
     }
     let active = if enabled { shortcut.clone() } else { None };
     state.hotkey.set(active)?;
-    let result: Result<()> = (|| {
-        let path = preferences_path(&state.path);
-        let prefs = Preferences {
-            automatic: previous.automatic,
-            keep_tv_on: previous.keep_tv_on,
-            shortcut_enabled: enabled,
-            shortcut: shortcut.clone(),
-            ..Preferences::from(&previous)
-        };
-        let mut file =
-            tempfile::NamedTempFile::new_in(path.parent().context("Missing settings directory")?)?;
-        file.write_all(&serde_json::to_vec_pretty(&prefs)?)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
-    })();
-    if result.is_err() {
+    let prefs = Preferences {
+        shortcut_enabled: enabled,
+        shortcut: shortcut.clone(),
+        ..Preferences::from(&previous)
+    };
+    if write_preferences(&state.path, &prefs).is_err() {
         let _ = state.hotkey.set(if previous.shortcut_enabled {
             previous.shortcut
         } else {
@@ -1143,6 +1212,18 @@ mod device_tests {
             certificate_sha256: None,
             broadcast: "192.0.2.255".parse().unwrap(),
             transport: ltac::config::Transport::Auto,
+        }
+    }
+
+    #[test]
+    fn failed_legacy_write_restores_both_edits_and_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices").join("tv.json");
+        config(1).save(&path).unwrap();
+        let original = Config::load(&path).unwrap();
+        for next in [Some(&config(2)), None] {
+            assert!(update_device_files(&original, next, || anyhow::bail!("disk full")).is_err());
+            assert_eq!(Config::load(&path).unwrap().ip, original.ip);
         }
     }
 

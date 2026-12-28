@@ -19,6 +19,15 @@ for (const path of ['Cargo.toml', 'src-tauri/Cargo.toml']) {
 const recipe = await read('installer/LTAC.nsi');
 assert.match(recipe, /^RequestExecutionLevel admin$/m);
 assert.match(recipe, /!insertmacro Service Install/);
+assert.match(recipe, /Sysnative\\WindowsPowerShell\\.*Manage-Service\.ps1/);
+assert.match(recipe, /Function \.onInstFailed[\s\S]*?\$UpdatePaused == 1\s+!insertmacro UpdateGuard Resume/);
+assert.match(recipe, /!insertmacro UpdateGuard Pause[\s\S]*?StrCpy \$UpdatePaused 1[\s\S]*?!insertmacro Service Stop/);
+assert.match(await read('tools/Update-LTAC.ps1'), /'Pause' -and -not \$wasEnabled\) \{ exit 2 \}/);
+assert.match(recipe, /!insertmacro Service Stop\s+StrCpy \$UpdatePaused 0\s+ClearErrors\s+File .*LTAC\.exe/);
+const serviceHelper = await read('tools/Manage-Service.ps1');
+assert.match(serviceHelper, /Is64BitProcess/);
+assert.match(serviceHelper, /\$process\.Path -eq \$candidate\.ExecutablePath/);
+assert.match(serviceHelper, /::Open\(\$file, 'Open', 'ReadWrite', 'None'\)[\s\S]*Stop-Service/);
 assert.match(recipe, /!insertmacro Service Remove/);
 assert.doesNotMatch(recipe, /WebView|nsis_tauri_utils/i);
 assert.equal(config.resources['ltac-service.exe'], 'target/release/ltac-service.exe');

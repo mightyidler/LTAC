@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <new>
 #include <set>
 #include <string_view>
@@ -58,9 +59,15 @@ struct Bezier {
 
 constexpr Bezier ToBlack{0.24, 0.12, 0.28, 1.0};
 constexpr Bezier ToTransparent{0.34, 0.0, 0.30, 1.0};
-constexpr auto ToBlackDuration = Milliseconds{260};
-constexpr auto ToTransparentDuration = Milliseconds{340};
+constexpr auto ToBlackDuration = Milliseconds{130};
+constexpr auto ToTransparentDuration = Milliseconds{170};
 
+} // namespace
+
+// Windows implements these interfaces outside this translation unit. They
+// must have external linkage. With anonymous types an optimized MinGW build
+// devirtualized the WinRT calls into calls to invalid addresses.
+namespace ltac::xaml_abi {
 // The first methods in these Windows SDK WinRT interfaces are sufficient here.
 // Declare the ABI prefixes so the extension also builds with MinGW's XAML headers.
 constexpr GUID ShapeId{0x786f2b75, 0x9aa0, 0x454d, {0xae, 0x06, 0xa2, 0x46, 0x6e, 0x37, 0xc8, 0x32}};
@@ -88,6 +95,11 @@ struct Element : IInspectable {
     virtual HRESULT STDMETHODCALLTYPE SetOpacity(double) = 0;
 };
 
+} // namespace ltac::xaml_abi
+
+namespace {
+using namespace ltac::xaml_abi;
+
 ComPtr<Brush> make_background_brush() {
     HSTRING_HEADER storage{};
     HSTRING name{};
@@ -98,7 +110,7 @@ ComPtr<Brush> make_background_brush() {
     if (SUCCEEDED(WindowsCreateStringReference(type, ARRAYSIZE(type) - 1, &storage, &name)) &&
         SUCCEEDED(RoGetActivationFactory(name, BrushFactoryId, reinterpret_cast<void**>(factory.GetAddressOf()))) &&
         SUCCEEDED(factory->Create(Color{255, 0, 0, 0}, solid.GetAddressOf()))) {
-        solid->QueryInterface(BrushId, reinterpret_cast<void**>(brush.GetAddressOf()));
+        if (solid) solid->QueryInterface(BrushId, reinterpret_cast<void**>(brush.GetAddressOf()));
     }
     return brush;
 }
@@ -114,9 +126,10 @@ struct Border {
     double opacity = 0;
     bool hidden = false;
 
-    void update(bool hide) {
+    template<class StillPresent>
+    void update(bool hide, StillPresent present) {
         double current = 0;
-        if (FAILED(element->GetOpacity(&current))) return;
+        if (FAILED(element->GetOpacity(&current)) || !present()) return;
         if (hide && current != 0 && SUCCEEDED(element->SetOpacity(0))) {
             opacity = current;
             hidden = true;
@@ -128,11 +141,13 @@ struct Border {
 
 struct XamlThread {
     std::map<InstanceHandle, InstanceHandle> parents;
-    std::map<InstanceHandle, Layer> layers;
-    std::map<InstanceHandle, Border> borders;
+    std::map<InstanceHandle, std::shared_ptr<Layer>> layers;
+    std::map<InstanceHandle, std::shared_ptr<Border>> borders;
     std::set<InstanceHandle> taskbar_frames;
     ComPtr<Brush> background;
     HWND painter = nullptr;
+    HWND controller = nullptr;
+    bool painting = false;
     double opacity = 0;
     double start_opacity = 0;
     double target_opacity = 0;
@@ -141,8 +156,13 @@ struct XamlThread {
 };
 thread_local XamlThread tree;
 
-void set_opacity(double opacity) {
-    if (SUCCEEDED(tree.background->SetOpacity(opacity))) tree.opacity = opacity;
+bool set_opacity(double opacity) {
+    const auto brush = tree.background;
+    if (brush && SUCCEEDED(brush->SetOpacity(opacity)) && brush.Get() == tree.background.Get()) {
+        tree.opacity = opacity;
+        return true;
+    }
+    return false;
 }
 
 void transition_to(double target) {
@@ -176,56 +196,94 @@ void advance_transition() {
     set_opacity(tree.start_opacity + (tree.target_opacity - tree.start_opacity) * progress);
 }
 
-void refresh() {
-    const auto controller = FindWindowExW(HWND_MESSAGE, nullptr, L"Static", Controller);
-    const auto mode = reinterpret_cast<ULONG_PTR>(GetPropW(controller, Mode));
-    if (mode) {
-        if (!tree.background) {
-            tree.background = make_background_brush();
-            if (tree.background) set_opacity(0);
-        }
-        if (tree.background) transition_to(mode == 2 ? 1.0 : 0.0);
-    } else if (tree.background && tree.painter) {
-        KillTimer(tree.painter, TransitionTimer);
-        tree.target_opacity = 0;
-        if (tree.opacity != 0) set_opacity(0);
+// XAML calls can synchronously notify us that a visual was removed. Keep the
+// current object alive and never advance an iterator invalidated by a callback.
+template<typename Map, typename Visit>
+void visit_visuals(const Map& items, Visit visit) {
+    auto it = items.begin();
+    while (it != items.end()) {
+        const auto handle = it->first;
+        {
+            const auto item = it->second;
+            visit(*item, [&] {
+                const auto live = items.find(handle);
+                return live != items.end() && live->second == item;
+            });
+        } // Releasing the last reference can itself remove another element.
+        it = items.upper_bound(handle);
     }
-    for (auto& [handle, border] : tree.borders) border.update(mode != 0);
+}
+
+bool paint_visuals(bool enabled) {
+    visit_visuals(tree.borders, [enabled](Border& border, auto present) {
+        border.update(enabled, present);
+    });
     bool painted = false;
-    for (auto& [handle, layer] : tree.layers) {
+    visit_visuals(tree.layers, [&](Layer& layer, auto present) {
         ComPtr<Brush> current;
-        if (FAILED(layer.shape->GetFill(current.GetAddressOf()))) {
-            continue;
-        }
+        if (FAILED(layer.shape->GetFill(current.GetAddressOf())) || !present()) return;
         if (current.Get() != layer.applied.Get()) {
             layer.original = current;
             layer.applied.Reset();
         }
-        if (!mode) {
+        if (!enabled) {
             if (layer.applied && SUCCEEDED(layer.shape->SetFill(layer.original.Get()))) {
                 layer.applied.Reset();
             }
         } else if (layer.original) {
-            const auto& brush = tree.background;
+            const auto brush = tree.background;
             if (brush && (brush.Get() == layer.applied.Get() ||
                           SUCCEEDED(layer.shape->SetFill(brush.Get())))) {
                 layer.applied = brush;
-                painted = true;
+                if (present()) painted = true;
             }
         }
+    });
+    return painted;
+}
+
+bool apply_mode(HWND controller, ULONG_PTR mode) {
+    if (!mode || !controller) {
+        if (tree.painter) KillTimer(tree.painter, TransitionTimer);
+        tree.controller = nullptr;
+        paint_visuals(false);
+        return false;
     }
-    if (painted) {
-        SetPropW(controller, Ready, reinterpret_cast<HANDLE>(1));
+    const double target = mode == 2 ? 1.0 : 0.0;
+    if (!tree.background || tree.controller != controller) {
+        // Configure the brush before assigning it to any visible layer. A new
+        // controller can supersede an old one before its disable message runs.
+        if (tree.painter) KillTimer(tree.painter, TransitionTimer);
+        if (!tree.background) tree.background = make_background_brush();
+        if (!set_opacity(target)) return false;
+        tree.controller = controller;
+        tree.start_opacity = tree.target_opacity = target;
+    } else {
+        transition_to(target);
+    }
+    return paint_visuals(true);
+}
+
+void refresh() {
+    const auto controller = FindWindowExW(HWND_MESSAGE, nullptr, L"Static", Controller);
+    const auto mode = controller ? reinterpret_cast<ULONG_PTR>(GetPropW(controller, Mode)) : 0;
+    if (apply_mode(controller, mode) && tree.painter && !GetPropW(controller, Ready)) {
+        // Read by LTAC asynchronously. Record when the first fill was set,
+        // independent of when the monitor next wakes to check the result.
+        SetPropW(controller, Ready, reinterpret_cast<HANDLE>(GetTickCount64()));
     }
 }
 
 LRESULT CALLBACK painter_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    if (message == WM_TIMER && wparam == TransitionTimer) {
-        if (tree.background) advance_transition();
-        return 0;
-    }
     if (message == ApplyMode || message == WM_TIMER) {
-        refresh();
+        if (tree.painting || window != tree.painter) return 0;
+        tree.painting = true;
+        if (message == WM_TIMER && wparam == TransitionTimer) {
+            if (tree.background && tree.controller) advance_transition();
+        } else {
+            refresh();
+        }
+        tree.painting = false;
         return 0;
     }
     return DefWindowProcW(window, message, wparam, lparam);
@@ -244,8 +302,9 @@ void schedule_paint() {
         tree.painter = CreateWindowExW(0, Painter, L"", 0, 0, 0, 0, 0,
                                        HWND_MESSAGE, nullptr, instance, nullptr);
         if (!tree.painter) return;
-        // Recover if Explorer changes a brush or the controller exits abruptly.
-        SetTimer(tree.painter, RecoveryTimer, 250, nullptr);
+        // Mode and visual changes post ApplyMode. This only repairs missed
+        // changes or an abrupt controller exit.
+        SetTimer(tree.painter, RecoveryTimer, 10000, nullptr);
     }
     PostMessageW(tree.painter, ApplyMode, 0, 0);
 }
@@ -271,6 +330,20 @@ public:
     virtual ~ComObject() = default;
 };
 
+bool under_taskbar(InstanceHandle ancestor) {
+    // A stale parent cycle must never block the shell's UI thread.
+    auto remaining = tree.parents.size();
+    while (ancestor) {
+        if (tree.taskbar_frames.count(ancestor)) return true;
+        if (!remaining) break;
+        --remaining;
+        const auto parent = tree.parents.find(ancestor);
+        if (parent == tree.parents.end()) break;
+        ancestor = parent->second;
+    }
+    return false;
+}
+
 class Watcher final : public ComObject<IVisualTreeServiceCallback2> {
     ComPtr<IXamlDiagnostics> diagnostics;
 public:
@@ -286,14 +359,17 @@ public:
         if (mutation == Remove) {
             tree.parents.erase(element.Handle);
             tree.taskbar_frames.erase(element.Handle);
-            tree.layers.erase(element.Handle);
-            tree.borders.erase(element.Handle);
+            // Release COM references only after the maps and painter are consistent.
+            auto layer = tree.layers.extract(element.Handle);
+            auto border = tree.borders.extract(element.Handle);
             if (tree.layers.empty() && tree.borders.empty() && tree.painter) {
-                DestroyWindow(tree.painter);
+                const auto painter = tree.painter;
                 tree.painter = nullptr;
-                tree.background.Reset();
+                tree.controller = nullptr;
                 tree.opacity = 0;
                 tree.target_opacity = 0;
+                tree.background.Reset();
+                DestroyWindow(painter);
             }
             return S_OK;
         }
@@ -304,24 +380,18 @@ public:
             tree.taskbar_frames.insert(element.Handle);
         } else if (type == L"Windows.UI.Xaml.Shapes.Rectangle" &&
                    (name == L"BackgroundFill" || name == L"BackgroundStroke")) {
-            auto ancestor = relation.Parent;
-            while (ancestor && tree.taskbar_frames.count(ancestor) == 0) {
-                const auto parent = tree.parents.find(ancestor);
-                if (parent == tree.parents.end() || parent->second == ancestor) break;
-                ancestor = parent->second;
-            }
-            if (tree.taskbar_frames.count(ancestor)) {
+            if (under_taskbar(relation.Parent)) {
                 ComPtr<IInspectable> instance;
-                if (SUCCEEDED(diagnostics->GetIInspectableFromHandle(element.Handle, instance.GetAddressOf()))) {
+                if (SUCCEEDED(diagnostics->GetIInspectableFromHandle(element.Handle, instance.GetAddressOf())) && instance) {
                     if (name == L"BackgroundStroke") {
                         ComPtr<Element> border;
-                        if (SUCCEEDED(instance->QueryInterface(ElementId, reinterpret_cast<void**>(border.GetAddressOf())))) {
-                            tree.borders.try_emplace(element.Handle, Border{std::move(border)});
+                        if (SUCCEEDED(instance->QueryInterface(ElementId, reinterpret_cast<void**>(border.GetAddressOf()))) && border) {
+                            tree.borders.try_emplace(element.Handle, std::make_shared<Border>(Border{std::move(border)}));
                         }
                     } else {
                         ComPtr<Shape> shape;
-                        if (SUCCEEDED(instance->QueryInterface(ShapeId, reinterpret_cast<void**>(shape.GetAddressOf())))) {
-                            tree.layers.try_emplace(element.Handle, Layer{std::move(shape), {}, {}});
+                        if (SUCCEEDED(instance->QueryInterface(ShapeId, reinterpret_cast<void**>(shape.GetAddressOf()))) && shape) {
+                            tree.layers.try_emplace(element.Handle, std::make_shared<Layer>(Layer{std::move(shape), {}, {}}));
                         }
                     }
                     if (!tree.layers.empty() || !tree.borders.empty()) {

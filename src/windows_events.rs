@@ -38,6 +38,7 @@ pub struct Source {
     hwnd: usize,
     thread: Option<std::thread::JoinHandle<()>>,
     shutdown_relay: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
 }
 struct ContextData {
     sender: NoticeSender,
@@ -104,8 +105,8 @@ unsafe extern "system" fn network_changed(
     // Runs on an OS callback thread. Nonblocking send only; cancellation is
     // performed by the window-owning thread before ContextData is dropped.
     if !context.is_null() {
-        let context = unsafe { &*context.cast::<ContextData>() };
-        let _ = context.sender.send(Notice {
+        let sender = unsafe { &*context.cast::<NoticeSender>() };
+        let _ = sender.send(Notice {
             preceding: None,
             event: Event::NetworkChanged,
             suspend_ack: None,
@@ -118,6 +119,8 @@ impl Source {
         let (ready_tx, ready_rx) = oneshot::channel();
         let shutdown_relay = Arc::new(AtomicBool::new(false));
         let relay = shutdown_relay.clone();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = stopping.clone();
         let thread = std::thread::spawn(move || {
             let mut ready_tx = Some(ready_tx);
             let result = unsafe {
@@ -130,6 +133,7 @@ impl Source {
                         shutdown_query: std::cell::Cell::new(false),
                     },
                     &mut ready_tx,
+                    &stop,
                 )
             };
             if let Err(error) = result
@@ -146,6 +150,7 @@ impl Source {
             hwnd,
             thread: Some(thread),
             shutdown_relay,
+            stopping,
         })
     }
 
@@ -156,10 +161,11 @@ impl Source {
 }
 impl Drop for Source {
     fn drop(&mut self) {
-        // The handle belongs to our thread. WM_CLOSE destroys it there, then
-        // WM_DESTROY stops its message pump and releases registrations.
-        unsafe {
-            PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0);
+        self.stopping.store(true, Ordering::Release);
+        if unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) } == 0 {
+            // A full queue cannot accept WM_CLOSE. The loop cleans up on
+            // its next message, without blocking the caller in join().
+            return;
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -170,6 +176,7 @@ impl Drop for Source {
 unsafe fn message_loop(
     context: ContextData,
     ready: &mut Option<oneshot::Sender<std::result::Result<usize, String>>>,
+    stopping: &AtomicBool,
 ) -> Result<()> {
     // All pointer-based calls are restricted to this window-owning thread.
     // Context outlives CreateWindow + the entire message pump + DestroyWindow.
@@ -188,8 +195,10 @@ unsafe fn message_loop(
             return Err(std::io::Error::last_os_error())
                 .context("Register power event window class");
         }
+        // A message-only window would miss broadcasts. Keep the top-level
+        // receiver out of the taskbar even when Explorer rebuilds its buttons.
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.as_ptr(),
             class.as_ptr(),
             0,
@@ -237,7 +246,8 @@ unsafe fn message_loop(
         let code = NotifyIpInterfaceChange(
             AF_INET,
             Some(network_changed),
-            (&context as *const ContextData).cast(),
+            // Only share the sender. ContextData also owns thread-local Cells.
+            (&context.sender as *const NoticeSender).cast(),
             false,
             &mut network,
         );
@@ -267,6 +277,9 @@ unsafe fn message_loop(
             let result = GetMessageW(&mut message, null_mut(), 0, 0);
             if result <= 0 {
                 break result == -1;
+            }
+            if stopping.load(Ordering::Acquire) {
+                break false;
             }
             TranslateMessage(&message);
             DispatchMessageW(&message);
@@ -485,6 +498,20 @@ unsafe fn shutdown_notice(hwnd: HWND, event: Event) {
 mod tests {
     use super::*;
     static NATIVE_WINDOW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn power_receiver_is_hidden_and_excluded_from_taskbar() {
+        let _window = NATIVE_WINDOW.lock().await;
+        let (sender, _receiver) = crate::sync::notice_channel();
+        let source = Source::start(sender, false).await.unwrap();
+        let hwnd = source.hwnd as HWND;
+        let style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        assert_ne!(style & WS_EX_TOOLWINDOW, 0);
+        assert_ne!(style & WS_EX_NOACTIVATE, 0);
+        assert_eq!(style & WS_EX_APPWINDOW, 0);
+        assert!(unsafe { GetParent(hwnd) }.is_null());
+    }
 
     #[tokio::test]
     async fn shutdown_query_and_cancel_are_reversible_and_ignore_logoff_or_app_update() {

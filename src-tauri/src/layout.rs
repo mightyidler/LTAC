@@ -1213,10 +1213,9 @@ impl Panel {
                 "평소엔 투명하고, 창을 최대화하면 검게 바뀝니다.",
                 Action::Taskbar(!s.taskbar_enabled),
             )))
-            .when(s.taskbar_error, |content| {
+            .when_some(s.taskbar_issue, |content, issue| {
                 content.child(appear(
-                    label(self.t("작업 표시줄 스타일을 적용하지 못했어요."), 12., 16.)
-                        .text_color(p.red),
+                    label(self.t(issue.message()), 12., 16.).text_color(p.red),
                 ))
             })
             .child(appear(p.heading(self.t("일반")).mt(px(16.))));

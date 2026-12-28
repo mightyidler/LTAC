@@ -31,8 +31,9 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 !insertmacro MUI_LANGUAGE "Korean"
 !insertmacro MUI_LANGUAGE "Japanese"
 
+Var UpdatePaused
 !macro Service ACTION
-  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Manage-Service.ps1" -Action ${ACTION} -InstallDirectory "$INSTDIR"'
+  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\Manage-Service.ps1" -Action ${ACTION} -InstallDirectory "$INSTDIR"'
   Pop $0
   ${If} $0 != 0
     SetErrorLevel 1
@@ -104,18 +105,45 @@ Function .onInstSuccess
   ${EndIf}
 FunctionEnd
 
+!macro UpdateGuard ACTION
+  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\UpdateGuard.ps1" -Action ${ACTION} -InstallDirectory "$INSTDIR"'
+  Pop $0
+!macroend
+
+Function .onInstFailed
+  ; Only resume the previous updater if we aborted before replacing binaries.
+  ${If} $UpdatePaused == 1
+    !insertmacro UpdateGuard Resume
+    SetErrorLevel 1
+  ${EndIf}
+FunctionEnd
+
 Section "LTAC"
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/LTAC-AUTOUPDATE" $1
   ${If} ${Errors}
     ${If} ${FileExists} "$INSTDIR\Update-LTAC.ps1"
-      !insertmacro ScheduledTask Disable
+      InitPluginsDir
+      File /oname=$PLUGINSDIR\UpdateGuard.ps1 "..\tools\Update-LTAC.ps1"
+      !insertmacro UpdateGuard Pause
+      ${If} $0 == 0
+        StrCpy $UpdatePaused 1
+      ${ElseIf} $0 != 2
+        SetErrorLevel 1
+        Abort "LTAC could not pause automatic updates."
+      ${EndIf}
     ${EndIf}
   ${EndIf}
+  ClearErrors
   SetOutPath "$INSTDIR"
   File "..\tools\Manage-Service.ps1"
+  ${If} ${Errors}
+    SetErrorLevel 1
+    Abort "LTAC setup could not prepare the service helper."
+  ${EndIf}
   !insertmacro Service Stop
+  StrCpy $UpdatePaused 0
   ClearErrors
   File "..\src-tauri\target\release\LTAC.exe"
   File "..\target\release\ltac-service.exe"

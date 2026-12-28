@@ -1,10 +1,6 @@
+use super::desktop_events::{self, Events, RECONCILE, Reason, Wake};
 use super::*;
-use std::{
-    os::windows::ffi::OsStrExt,
-    ptr::null_mut,
-    sync::mpsc::{self, RecvTimeoutError},
-    thread,
-};
+use std::{os::windows::ffi::OsStrExt, ptr::null_mut, thread, time::Instant};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::{
     Win32::{
@@ -24,28 +20,134 @@ const PAINTER: PCWSTR = w!("LTAC.Taskbar.Painter.5");
 const MODE: PCWSTR = w!("LTAC.Taskbar.Mode");
 const READY: PCWSTR = w!("LTAC.Taskbar.Ready");
 const SITE: GUID = GUID::from_u128(0xf2f3a811_4d26_4adc_967f_7002ea613b38);
-const CHECK_WINDOWS: Duration = Duration::from_millis(50);
+// Confirm that the same tray and rendering host survive a short startup burst.
+const CONFIRM_TRAY: Duration = Duration::from_millis(32);
 const RECOVERY_INTERVAL: Duration = Duration::from_millis(250);
 
-fn repaint_xaml() {
-    let mut painter = null_mut();
-    loop {
-        painter = unsafe { FindWindowExW(HWND_MESSAGE, painter, PAINTER, std::ptr::null()) };
-        if painter.is_null() {
-            break;
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) enum Issue {
+    Unavailable,
+    ExplorerRestarted,
+}
+
+impl Issue {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Unavailable => "작업 표시줄 스타일을 적용하지 못했어요.",
+            Self::ExplorerRestarted => {
+                "탐색기가 다시 시작돼 작업 표시줄 효과를 중단했어요. 설정은 유지됩니다."
+            }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tray {
+    pid: u32,
+    window: usize,
+    host: usize,
+    xaml: bool,
+}
+
+fn current_tray() -> Option<Tray> {
+    let primary = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
+    let shell = unsafe { GetShellWindow() };
+    if primary.is_null() || shell.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    let mut shell_pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(primary, &mut pid);
+        GetWindowThreadProcessId(shell, &mut shell_pid);
+    }
+    let mut rect = windows_sys::Win32::Foundation::RECT::default();
+    if pid == 0
+        || pid != shell_pid
+        || unsafe { IsWindowVisible(primary) == 0 || GetWindowRect(primary, &mut rect) == 0 }
+        || rect.right <= rect.left
+        || rect.bottom <= rect.top
+    {
+        return None;
+    }
+    let (host, xaml) = taskbar_host(primary)?;
+    Some(Tray {
+        pid,
+        window: primary as usize,
+        host: host as usize,
+        xaml,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Wait,
+    Apply(Tray),
+    Stop { previous: u32, current: u32 },
+}
+
+#[derive(Default)]
+struct ShellGuard {
+    candidate: Option<(Tray, Instant)>,
+    // Never forget a process we touched just because its windows disappeared.
+    // A new monitor (explicit off/on) is needed to target a different process.
+    owner: Option<u32>,
+}
+
+impl ShellGuard {
+    fn observe(&mut self, tray: Option<Tray>, now: Instant) -> Decision {
+        let Some(tray) = tray else {
+            self.candidate = None;
+            return Decision::Wait;
+        };
+        if let Some(previous) = self.owner
+            && previous != tray.pid
+        {
+            return Decision::Stop {
+                previous,
+                current: tray.pid,
+            };
+        }
+        match self.candidate {
+            Some((last, deadline)) if last == tray => {
+                if now >= deadline {
+                    self.owner = Some(tray.pid);
+                    return Decision::Apply(tray);
+                }
+            }
+            _ => self.candidate = Some((tray, now + CONFIRM_TRAY)),
+        }
+        Decision::Wait
+    }
+}
+
+fn painters() -> impl Iterator<Item = HWND> {
+    let mut painter = null_mut();
+    std::iter::from_fn(move || {
+        painter = unsafe { FindWindowExW(HWND_MESSAGE, painter, PAINTER, std::ptr::null()) };
+        (!painter.is_null()).then_some(painter)
+    })
+}
+
+fn repaint_xaml() {
+    for painter in painters() {
         unsafe { PostMessageW(painter, WM_APP + 1, 0, 0) };
     }
 }
 
+fn resident_painter(pid: u32) -> bool {
+    painters().any(|window| LegacyTaskbars::owned_by(window, pid))
+}
+
 pub(super) struct Monitor {
-    stop: mpsc::Sender<()>,
+    stop: Wake,
     thread: thread::JoinHandle<()>,
 }
 
 impl Monitor {
     pub(super) fn start(app: Backend) -> Result<Self> {
-        let (stop, commands) = mpsc::channel();
+        let stop = Wake::new()?;
+        let commands = stop.clone();
         let thread = thread::Builder::new()
             .name("LTAC taskbar".into())
             .spawn(move || watch(&app, &commands))?;
@@ -53,7 +155,7 @@ impl Monitor {
     }
 
     pub(super) fn stop(self) {
-        let _ = self.stop.send(());
+        self.stop.notify();
         let _ = self.thread.join();
     }
 }
@@ -74,7 +176,7 @@ pub(super) async fn set_enabled(
         .map_err(|_| "설정을 저장하지 못했어요.".to_string())?;
     update(&state.view, &app, |snapshot| {
         snapshot.taskbar_enabled = enabled;
-        snapshot.taskbar_error = false;
+        snapshot.taskbar_issue = None;
     });
     let mut monitor = state.taskbar.lock().unwrap_or_else(|e| e.into_inner());
     if enabled {
@@ -146,54 +248,88 @@ impl Drop for Controller {
     }
 }
 
-fn watch(app: &Backend, commands: &mpsc::Receiver<()>) {
+fn watch(app: &Backend, commands: &Wake) {
     let Ok(controller) = Controller::create() else {
-        report_error(app, true);
+        report_issue(app, Some(Issue::Unavailable));
         return;
     };
-    let mut explorer = 0;
+    let started = Instant::now();
+    let start_tick = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let events = Events::taskbar();
+    let mut guard = ShellGuard::default();
+    let mut first_apply = true;
     let mut attachment = Attachment::default();
     let mut legacy = LegacyTaskbars::default();
     let mut failed = false;
+    let mut missing_since = None;
     loop {
-        let primary = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
-        if !primary.is_null() {
-            let mut pid = 0;
-            unsafe { GetWindowThreadProcessId(primary, &mut pid) };
-            if explorer != pid {
-                explorer = pid;
-                attachment = Attachment::default();
-                unsafe { RemovePropW(controller.0, READY) };
+        let mut deadline = Instant::now() + RECONCILE;
+        match guard.observe(current_tray(), Instant::now()) {
+            Decision::Wait => {
+                if let Some((_, stable_at)) = guard.candidate {
+                    missing_since = None;
+                    deadline = stable_at;
+                } else if missing_since.get_or_insert_with(Instant::now).elapsed() < RECONCILE {
+                    deadline = Instant::now() + RECOVERY_INTERVAL;
+                }
             }
-            let opaque = has_maximized_window();
-            let problem = if xaml_taskbar(primary) {
-                legacy.restore();
-                controller.set_mode(Some(opaque));
-                attachment.update(controller.0, pid)
-            } else {
-                controller.set_mode(None);
-                !legacy.apply(primary, opaque)
-            };
-            if failed != problem {
-                failed = problem;
-                report_error(app, failed);
+            Decision::Stop { previous, current } => {
+                if let Some(state) = app.try_state() {
+                    let _ = state.journal.clone().record(
+                        "taskbar_explorer_changed",
+                        json!({"previous_pid": previous, "current_pid": current}),
+                    );
+                }
+                report_issue(app, Some(Issue::ExplorerRestarted));
+                // Stale tray handles may have been reused by the new shell.
+                return;
+            }
+            Decision::Apply(tray) => {
+                missing_since = None;
+                let opaque = has_maximized_window();
+                if std::mem::take(&mut first_apply)
+                    && let Some(state) = app.try_state()
+                {
+                    let _ = state.journal.clone().record(
+                        "taskbar_apply_started",
+                        json!({"pid":tray.pid,"wait_ms":started.elapsed().as_millis(),"xaml":tray.xaml,"opaque":opaque,"window_hooks":events.count()}),
+                    );
+                }
+                let problem = if tray.xaml {
+                    legacy.restore();
+                    controller.set_mode(Some(opaque));
+                    let problem = attachment.update(controller.0, tray.pid, app, start_tick);
+                    if let Some(next) = attachment.next.filter(|next| *next > Instant::now()) {
+                        deadline = deadline.min(next);
+                    }
+                    problem
+                } else {
+                    controller.set_mode(None);
+                    !legacy.apply(tray, opaque)
+                };
+                if failed != problem {
+                    failed = problem;
+                    report_issue(app, failed.then_some(Issue::Unavailable));
+                }
             }
         }
-        if !matches!(
-            commands.recv_timeout(CHECK_WINDOWS),
-            Err(RecvTimeoutError::Timeout)
-        ) {
-            break;
+        match desktop_events::wait(commands, None, Some(deadline), |_| false) {
+            Ok(Reason::Signal) => break,
+            Ok(_) => {}
+            Err(_) => {
+                report_issue(app, Some(Issue::Unavailable));
+                break;
+            }
         }
     }
     legacy.restore();
 }
 
-fn report_error(app: &Backend, failed: bool) {
+fn report_issue(app: &Backend, issue: Option<Issue>) {
     if let Some(state) = app.try_state() {
         update(&state.view, app, |snapshot| {
             if snapshot.taskbar_enabled {
-                snapshot.taskbar_error = failed;
+                snapshot.taskbar_issue = issue;
             }
         });
     }
@@ -234,11 +370,17 @@ fn has_maximized_window() -> bool {
     found
 }
 
-fn xaml_taskbar(primary: HWND) -> bool {
+fn taskbar_host(primary: HWND) -> Option<(HWND, bool)> {
     let class = w!("Windows.UI.Composition.DesktopWindowContentBridge");
-    let bridge = unsafe { FindWindowExW(primary, null_mut(), class, std::ptr::null()) };
-    !bridge.is_null()
-        && unsafe { FindWindowExW(primary, bridge, class, std::ptr::null()) }.is_null()
+    let child = |after, class| unsafe { FindWindowExW(primary, after, class, std::ptr::null()) };
+    let bridge = child(null_mut(), class);
+    if bridge.is_null() {
+        // The modern tray also has zero bridges while Explorer constructs it.
+        // Only take the classic path if its toolbar host actually exists.
+        let toolbar = child(null_mut(), w!("ReBarWindow32"));
+        return (!toolbar.is_null()).then_some((toolbar, false));
+    }
+    Some((bridge, child(bridge, class).is_null()))
 }
 
 #[derive(Default)]
@@ -247,20 +389,36 @@ struct Attachment {
     library: Option<tempfile::TempPath>,
     next: Option<std::time::Instant>,
     attached: bool,
+    reported: bool,
 }
 
 impl Attachment {
-    fn update(&mut self, controller: HWND, pid: u32) -> bool {
-        if !unsafe { GetPropW(controller, READY) }.is_null() {
+    fn update(&mut self, controller: HWND, pid: u32, app: &Backend, start_tick: u64) -> bool {
+        let ready = unsafe { GetPropW(controller, READY) } as u64;
+        if ready != 0 {
+            // Older resident extensions use 1 as a boolean acknowledgement.
+            if !std::mem::replace(&mut self.reported, true)
+                && let Some(state) = app.try_state()
+            {
+                let _ = state.journal.clone().record(
+                    "taskbar_first_fill",
+                    json!({"pid": pid, "elapsed_ms":ready.checked_sub(start_tick)}),
+                );
+            }
+            self.next = None;
             return false;
         }
         let now = std::time::Instant::now();
-        let Some(next) = self.next else {
-            // A watcher from an earlier LTAC run can reconnect on its next tick.
-            self.next = Some(now + RECOVERY_INTERVAL);
+        if self.next.is_some_and(|next| now < next) {
             return false;
-        };
-        if now < next {
+        }
+        if resident_painter(pid) {
+            // Never load a second extension just because a busy UI thread
+            // hasn't acknowledged ApplyMode yet.
+            if self.next.is_some() {
+                return true;
+            }
+            self.next = Some(now + Duration::from_secs(5));
             return false;
         }
         if self.attached || self.tries >= 20 {
@@ -270,13 +428,22 @@ impl Attachment {
             .encode_utf16()
             .collect::<Vec<_>>();
         self.tries += 1;
+        if self.tries == 1
+            && let Some(state) = app.try_state()
+        {
+            let _ = state.journal.clone().record(
+                "taskbar_attachment_started",
+                json!({"pid": pid, "version": env!("CARGO_PKG_VERSION")}),
+            );
+        }
         self.attached = self.attach(pid, &connection).unwrap_or(false);
         self.next = Some(
-            now + if self.attached {
-                Duration::from_secs(5)
-            } else {
-                RECOVERY_INTERVAL
-            },
+            Instant::now()
+                + if self.attached {
+                    Duration::from_secs(5)
+                } else {
+                    RECOVERY_INTERVAL
+                },
         );
         false
     }
@@ -379,20 +546,29 @@ fn accent(window: HWND, opaque: bool) -> bool {
 #[derive(Default)]
 struct LegacyTaskbars {
     windows: Vec<HWND>,
+    owner: u32,
     last_apply: Option<(HWND, bool, std::time::Instant, bool)>,
 }
 
 impl LegacyTaskbars {
-    fn apply(&mut self, primary: HWND, opaque: bool) -> bool {
+    fn owned_by(window: HWND, owner: u32) -> bool {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        owner != 0 && owner == pid
+    }
+
+    fn apply(&mut self, tray: Tray, opaque: bool) -> bool {
+        let primary = tray.window as HWND;
         let now = std::time::Instant::now();
         if let Some((window, previous_mode, applied, ok)) = self.last_apply
             && window == primary
             && previous_mode == opaque
-            && now.duration_since(applied) < RECOVERY_INTERVAL
+            && now.duration_since(applied) < RECONCILE
         {
             return ok;
         }
         self.windows.clear();
+        self.owner = tray.pid;
         self.windows.push(primary);
         let mut after = null_mut();
         loop {
@@ -404,14 +580,14 @@ impl LegacyTaskbars {
                     std::ptr::null(),
                 )
             };
-            if after.is_null() {
+            if after.is_null() || self.windows.contains(&after) {
                 break;
             }
             self.windows.push(after);
         }
         let mut ok = true;
         for &window in &self.windows {
-            ok &= accent(window, opaque);
+            ok &= Self::owned_by(window, self.owner) && accent(window, opaque);
         }
         self.last_apply = Some((primary, opaque, now, ok));
         ok
@@ -420,7 +596,142 @@ impl LegacyTaskbars {
     fn restore(&mut self) {
         self.last_apply = None;
         for window in self.windows.drain(..) {
-            unsafe { SendNotifyMessageW(window, WM_DWMCOMPOSITIONCHANGED, 0, 0) };
+            if Self::owned_by(window, self.owner) {
+                unsafe { SendNotifyMessageW(window, WM_DWMCOMPOSITIONCHANGED, 0, 0) };
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn native_paint_survives_synchronous_visual_removal() {
+        let status =
+            std::process::Command::new(Path::new(env!("OUT_DIR")).join("taskbar_test.exe"))
+                .status()
+                .expect("run isolated taskbar test");
+        assert!(status.success(), "native taskbar test: {status}");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn optimized_first_paint_uses_windows_xaml_objects() {
+        let status =
+            std::process::Command::new(Path::new(env!("OUT_DIR")).join("taskbar_xaml_test.exe"))
+                .status()
+                .expect("run isolated optimized XAML test");
+        assert!(status.success(), "optimized XAML first paint: {status}");
+    }
+
+    fn tray(pid: u32) -> Tray {
+        Tray {
+            pid,
+            window: 100,
+            host: 200,
+            xaml: true,
+        }
+    }
+
+    #[test]
+    fn new_and_existing_shells_start_as_soon_as_the_tray_is_ready() {
+        for xaml in [true, false] {
+            let now = Instant::now();
+            let current = Tray { xaml, ..tray(1) };
+            let mut guard = ShellGuard::default();
+            assert_eq!(guard.observe(None, now), Decision::Wait);
+            assert_eq!(guard.observe(Some(current), now), Decision::Wait);
+            assert_eq!(
+                guard.observe(Some(current), now + Duration::from_millis(16)),
+                Decision::Wait
+            );
+            assert_eq!(
+                guard.observe(Some(current), now + Duration::from_millis(32)),
+                Decision::Apply(current)
+            );
+        }
+    }
+
+    #[test]
+    fn unstable_shells_before_first_attempt_can_be_replaced() {
+        let mut guard = ShellGuard::default();
+        let mut now = Instant::now();
+        for pid in 1..=17 {
+            assert_eq!(guard.observe(Some(tray(pid)), now), Decision::Wait);
+            now += CONFIRM_TRAY;
+        }
+        assert_eq!(
+            guard.observe(Some(tray(17)), now),
+            Decision::Apply(tray(17))
+        );
+    }
+
+    #[test]
+    fn restart_after_first_attempt_never_targets_another_explorer() {
+        // A delay alone cannot stop an attach-triggered crash: simulate a
+        // crash after the delay, including an absent tray between processes.
+        for xaml in [false, true] {
+            let mut guard = ShellGuard::default();
+            let now = Instant::now();
+            let first = Tray { xaml, ..tray(1) };
+            guard.observe(Some(first), now);
+            let start = now + CONFIRM_TRAY;
+            assert_eq!(guard.observe(Some(first), start), Decision::Apply(first));
+            assert_eq!(
+                guard.observe(Some(first), start + CONFIRM_TRAY),
+                Decision::Apply(first)
+            );
+            assert_eq!(
+                guard.observe(None, start + RECOVERY_INTERVAL),
+                Decision::Wait
+            );
+            for pid in 2..=17 {
+                let next = start + Duration::from_secs(1) * pid;
+                assert_eq!(
+                    guard.observe(Some(tray(pid)), next),
+                    Decision::Stop {
+                        previous: 1,
+                        current: pid
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_rebuilt_tray_and_changing_backend_restart_the_wait() {
+        let mut guard = ShellGuard::default();
+        let mut now = Instant::now();
+        let original = tray(1);
+        let rebuilt = Tray {
+            window: 101,
+            ..original
+        };
+        let legacy = Tray {
+            xaml: false,
+            ..rebuilt
+        };
+        for sample in [
+            Some(original),
+            None,
+            Some(original),
+            Some(rebuilt),
+            Some(Tray {
+                host: 201,
+                ..rebuilt
+            }),
+            Some(legacy),
+        ] {
+            assert_eq!(guard.observe(sample, now), Decision::Wait);
+            now += CONFIRM_TRAY / 2;
+            assert_eq!(guard.observe(sample, now), Decision::Wait);
+        }
+        assert_eq!(
+            guard.observe(Some(legacy), now + CONFIRM_TRAY / 2),
+            Decision::Apply(legacy)
+        );
     }
 }

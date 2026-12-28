@@ -18,13 +18,21 @@ $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator installation is required.' }
 $install = [IO.Path]::GetFullPath($InstallDirectory)
 if ($Action -in @('Stop', 'Remove')) {
+    if (-not [Environment]::Is64BitProcess) { throw 'LTAC setup requires native 64-bit PowerShell.' }
     $priorPaths = @('LTAC.exe', 'ltac-desktop.exe') | ForEach-Object { Join-Path $install $_ }
-    Get-Process -Name 'LTAC', 'ltac-desktop' -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($_.Path -and $_.Path -in $priorPaths) {
-            if (-not $_.HasExited) {
-                Stop-Process -InputObject $_ -Force
-                if (-not $_.WaitForExit(10000)) { throw 'LTAC did not exit before setup.' }
-            }
+    $candidates = Get-CimInstance Win32_Process -Filter "Name='LTAC.exe' OR Name='ltac-desktop.exe'"
+    foreach ($candidate in $candidates) {
+        if ($candidate.ExecutablePath -notin $priorPaths) { continue }
+        $process = Get-Process -Id $candidate.ProcessId -ErrorAction SilentlyContinue
+        if ($process -and -not $process.HasExited -and $process.Path -eq $candidate.ExecutablePath) {
+            Stop-Process -InputObject $process -Force -ErrorAction SilentlyContinue
+            if (-not $process.WaitForExit(10000)) { throw 'LTAC did not exit before setup.' }
+        }
+    }
+    # Refuse a partial upgrade before stopping the service or replacing any binary.
+    foreach ($file in ($priorPaths + @(Join-Path $install 'ltac-cli.exe'))) {
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            [IO.File]::Open($file, 'Open', 'ReadWrite', 'None').Dispose()
         }
     }
 }

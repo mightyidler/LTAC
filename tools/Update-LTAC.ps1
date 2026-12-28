@@ -1,7 +1,7 @@
 # The installer registers this task with a fixed action and no caller-supplied arguments.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('Register', 'Disable', 'Remove', 'Run', 'RegisterStartup', 'RemoveStartup')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('Register', 'Disable', 'Pause', 'Resume', 'Remove', 'Run', 'RegisterStartup', 'RemoveStartup')][string]$Action,
     [Parameter(Mandatory = $true)][string]$InstallDirectory
 )
 $ErrorActionPreference = 'Stop'
@@ -78,19 +78,31 @@ if ($Action -eq 'Register') {
     exit 0
 }
 
-if ($Action -in @('Disable', 'Remove')) {
+if ($Action -in @('Disable', 'Pause', 'Resume', 'Remove')) {
     $task = $null
     try { $task = $folder.GetTask($taskName) }
     catch [IO.FileNotFoundException] { }
-    if ($task) {
-        $task.Enabled = $false
-        $deadline = (Get-Date).AddMinutes(10)
-        while ($task.GetInstances(0).Count -gt 0) {
-            if ((Get-Date) -ge $deadline) { throw 'The active LTAC update did not finish.' }
-            Start-Sleep -Milliseconds 500
-        }
-        if ($Action -eq 'Remove') { $folder.DeleteTask($taskName, 0) }
+    if ($Action -eq 'Resume') {
+        if ($task) { $task.Enabled = $true }
+        exit 0
     }
+    $wasEnabled = $task -and $task.Enabled
+    if ($task) {
+        try {
+            $task.Enabled = $false
+            $deadline = (Get-Date).AddMinutes(10)
+            while ($task.GetInstances(0).Count -gt 0) {
+                if ((Get-Date) -ge $deadline) { throw 'The active LTAC update did not finish.' }
+                Start-Sleep -Milliseconds 500
+            }
+            if ($Action -eq 'Remove') { $folder.DeleteTask($taskName, 0) }
+        } catch {
+            if ($wasEnabled) { $task.Enabled = $true }
+            throw
+        }
+    }
+    # Tell setup whether rollback should restore this task.
+    if ($Action -eq 'Pause' -and -not $wasEnabled) { exit 2 }
     exit 0
 }
 

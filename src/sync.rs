@@ -44,6 +44,9 @@ pub struct State {
     desired: Option<Target>,
 }
 impl State {
+    pub(crate) fn can_wake(&self) -> bool {
+        !self.suspended && !self.ending
+    }
     pub fn is_ending(&self) -> bool {
         self.ending
     }
@@ -84,7 +87,7 @@ impl State {
                 self.suspended = false;
                 Some(Target::On)
             }
-            Event::DisplayOn if !self.suspended => Some(Target::On),
+            Event::DisplayOn if self.can_wake() => Some(Target::On),
             Event::DisplayOff => Some(Target::Off),
             Event::DisplayOn
             | Event::DisplayDimmed

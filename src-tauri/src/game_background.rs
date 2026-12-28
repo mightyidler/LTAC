@@ -1,5 +1,7 @@
 //! Runs in the tray's interactive Windows session, independently of the TV service.
+use super::desktop_events::{self, Events, RECONCILE, Wake};
 use super::*;
+use std::time::Instant;
 use std::{
     collections::BTreeMap,
     io::ErrorKind,
@@ -60,7 +62,8 @@ pub(super) async fn save_settings(
     edit: Edit,
 ) -> panel_ipc::Reply {
     let _operation = state.operation.lock().await;
-    let mut prefs = Preferences::from(&read(&state)?);
+    let previous = read(&state)?;
+    let mut prefs = Preferences::from(&previous);
     let settings = &mut prefs.game_background;
     match edit {
         Edit::Enable(on) => settings.enabled = on,
@@ -83,7 +86,11 @@ pub(super) async fn save_settings(
         }
     }
     write_preferences(&state.path, &prefs).map_err(|e| e.to_string())?;
-    state.game_background.send(prefs.game_background.clone())?;
+    if let Err(error) = state.game_background.send(prefs.game_background.clone()) {
+        write_preferences(&state.path, &Preferences::from(&previous))
+            .map_err(|rollback| format!("{error} / {rollback:#}"))?;
+        return Err(error);
+    }
     update(&state.view, &app, |s| {
         s.game_background = prefs.game_background
     });
@@ -92,30 +99,39 @@ pub(super) async fn save_settings(
 
 pub(super) struct Monitor {
     changes: mpsc::Sender<Option<Settings>>,
+    wake: Wake,
     worker: StdMutex<Option<JoinHandle<()>>>,
 }
 
 impl Monitor {
     pub(super) fn start(path: PathBuf, settings: Settings, journal: Journal) -> Result<Self> {
         let (changes, receiver) = mpsc::channel();
+        let wake = Wake::new()?;
+        let notify = wake.clone();
         let worker = thread::Builder::new()
             .name("ltac-game-background".into())
             .spawn(move || {
-                monitor(path, settings, receiver, journal);
+                monitor(path, settings, receiver, notify, journal);
             })?;
         Ok(Self {
             changes,
+            wake,
             worker: StdMutex::new(Some(worker)),
         })
     }
 
     fn send(&self, settings: Settings) -> panel_ipc::Reply {
-        self.changes.send(Some(settings)).map_err(|e| e.to_string())
+        self.changes
+            .send(Some(settings))
+            .map_err(|e| e.to_string())?;
+        self.wake.notify();
+        Ok(())
     }
 
     pub(super) fn stop(&self) {
         if let Some(worker) = self.worker.lock().unwrap().take() {
             let _ = self.changes.send(None);
+            self.wake.notify();
             let _ = worker.join();
         }
     }
@@ -127,13 +143,204 @@ impl Drop for Monitor {
     }
 }
 
+#[derive(Default)]
+struct BackgroundState {
+    applied: bool,
+    failed_apply: bool,
+    missing: u8,
+}
+
+impl BackgroundState {
+    fn observe(
+        &mut self,
+        watching: bool,
+        running: bool,
+        apply: impl FnOnce() -> Result<()>,
+        restore_original: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if !running {
+            // A process can temporarily be inaccessible between two snapshots.
+            self.missing = self.missing.saturating_add(1);
+            if watching && self.missing < 3 {
+                return Ok(());
+            }
+            self.failed_apply = false;
+            if std::mem::take(&mut self.applied) {
+                restore_original()?;
+            }
+        } else {
+            self.missing = 0;
+            if !self.applied && !self.failed_apply {
+                if let Err(error) = apply() {
+                    self.failed_apply = true;
+                    restore_original().context(format!("Apply black desktop: {error:#}"))?;
+                    return Err(error);
+                }
+                self.applied = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+// A temporary, local WMI subscription also covers games without visible windows.
+// The provider filters by session and basename. Only the full-path check in
+// find_game can authorize a wallpaper change. No permanent WMI registration.
+struct ProcessStarts(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ProcessStarts {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn start_query(games: &[PathBuf], session: u32) -> Option<String> {
+    let names = games
+        .iter()
+        .filter_map(|path| path.file_name()?.to_str())
+        .map(|name| {
+            format!(
+                "ProcessName = '{}'",
+                name.replace('\\', "\\\\").replace('\'', "\\'")
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    if names.is_empty() {
+        return None;
+    }
+    let names = names.into_iter().collect::<Vec<_>>().join(" OR ");
+    Some(format!(
+        "SELECT * FROM Win32_ProcessStartTrace WHERE SessionID = {session} AND ({names})"
+    ))
+}
+
+impl ProcessStarts {
+    fn listen(games: &[PathBuf], wake: Wake, mut log: Journal) -> Option<Self> {
+        let query = start_query(games, session_of(std::process::id())?)?;
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = stopped.clone();
+        // A slow or unavailable WMI service must not delay background restoration.
+        // The subscription is released on this thread after the bounded Next wait.
+        thread::Builder::new()
+            .name("ltac-game-starts".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{
+                    COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
+                };
+                let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let result = if init.is_ok() {
+                    let result = Self::receive(&query, &cancel, &wake, &mut log);
+                    unsafe { CoUninitialize() };
+                    result
+                } else {
+                    init.ok()
+                };
+                if let Err(error) = result
+                    && !cancel.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    let _ = log.record(
+                        "game_process_events",
+                        json!({"available":false,"code":error.code().0}),
+                    );
+                }
+            })
+            .ok()?;
+        Some(Self(stopped))
+    }
+
+    fn receive(
+        query: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        wake: &Wake,
+        log: &mut Journal,
+    ) -> windows::core::Result<()> {
+        use std::sync::atomic::Ordering;
+        use windows::{
+            Win32::System::{
+                Com::{
+                    CoSetProxyBlanket, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+                    RPC_C_IMP_LEVEL_IMPERSONATE,
+                },
+                Wmi::{
+                    IWbemLocator, WBEM_FLAG_CONNECT_USE_MAX_WAIT, WBEM_FLAG_FORWARD_ONLY,
+                    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_S_TIMEDOUT, WbemLocator,
+                },
+            },
+            core::BSTR,
+        };
+        let empty = BSTR::new();
+        let locator: IWbemLocator = unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_ALL)? };
+        let service = unsafe {
+            locator.ConnectServer(
+                &BSTR::from(r"ROOT\CIMV2"),
+                &empty,
+                &empty,
+                &empty,
+                WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
+                &empty,
+                None,
+            )?
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let stream = unsafe {
+            // RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, current user's identity.
+            CoSetProxyBlanket(
+                &service,
+                10,
+                0,
+                PCWSTR::null(),
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            )?;
+            service.ExecNotificationQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(query),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )?
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _ = log.record("game_process_events", json!({"available":true}));
+        wake.notify(); // Close the gap between initial enumeration and subscription.
+        while !cancel.load(Ordering::Acquire) {
+            let mut returned = 0;
+            let status = unsafe { stream.Next(1000, &mut [None], &mut returned) };
+            status.ok()?;
+            if returned != 0 && !cancel.load(Ordering::Acquire) {
+                wake.notify();
+            } else if status.0 != WBEM_S_TIMEDOUT.0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn review_delay(background: &BackgroundState) -> Duration {
+    if background.missing > 0 && (background.applied || background.failed_apply) {
+        Duration::from_millis(250)
+    } else {
+        RECONCILE
+    }
+}
+
 fn monitor(
     path: PathBuf,
     mut settings: Settings,
     changes: mpsc::Receiver<Option<Settings>>,
+    wake: Wake,
     mut journal: Journal,
 ) {
-    let mut applied = false;
+    let mut subscriptions = None;
+    let mut events_log = journal.clone();
+    let mut background = BackgroundState::default();
+    let mut retry_seconds = 1;
     let mut previous_error = None;
     let mut report = |result: Result<()>| {
         let error = result.err().map(|e| format!("{e:#}"));
@@ -141,47 +348,73 @@ fn monitor(
             let _ = journal.record("game_background_status", json!({"error": error}));
             previous_error = error.clone();
         }
-        error.is_some()
     };
     loop {
         let watching = settings.enabled && !settings.games.is_empty();
+        if watching && subscriptions.is_none() {
+            let events = Events::games();
+            let _ = events_log.record("game_window_events", json!({"hooks": events.count()}));
+            let starts = ProcessStarts::listen(&settings.games, wake.clone(), events_log.clone());
+            subscriptions = Some((events, starts));
+        } else if !watching {
+            subscriptions = None;
+        }
+        let mut process = None;
         let result = (|| {
             // Recover an interrupted restore/apply before taking a new snapshot.
-            if !applied {
+            if !background.applied {
                 restore(&path)?;
             }
-            let running = watching && game_running(&settings.games)?;
-            match (running, applied) {
-                (true, false) => {
-                    if let Err(error) = apply_black(&path) {
-                        restore(&path).context(format!("Apply black desktop: {error:#}"))?;
-                        return Err(error);
-                    }
-                    applied = true;
-                }
-                (false, true) => {
-                    applied = false;
-                    restore(&path)?;
-                }
-                _ => {}
-            }
-            Ok(())
+            let running = watching && find_game(&settings.games, &mut process)?;
+            background.observe(watching, running, || apply_black(&path), || restore(&path))
         })();
-        let failed = report(result);
-        let change = if failed || watching {
-            let delay = Duration::from_millis(if failed { 1000 } else { 250 });
-            match changes.recv_timeout(delay) {
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                value => value.ok().flatten(),
-            }
-        } else {
-            changes.recv().ok().flatten()
-        };
-        match change {
-            Some(next) => settings = next,
-            None => {
+        let retry_restore = result.is_err();
+        if retry_restore || !background.failed_apply {
+            report(result);
+        }
+        if retry_restore || watching {
+            let delay = if retry_restore {
+                Duration::from_secs(retry_seconds)
+            } else {
+                review_delay(&background)
+            };
+            retry_seconds = if retry_restore {
+                (retry_seconds * 2).min(60)
+            } else {
+                1
+            };
+            let deadline = Instant::now() + delay;
+            let reason = desktop_events::wait(&wake, process.as_ref(), Some(deadline), |pid| {
+                process.is_none() && !retry_restore && matches_game(pid, &settings.games)
+            });
+            if let Err(error) = reason {
+                let _ = events_log.record("game_wait_error", json!({"error": error.to_string()}));
                 report(restore(&path));
                 return;
+            }
+        } else {
+            // Nothing is registered while disabled. Wait for a settings command.
+            if desktop_events::wait(&wake, None, None, |_| false).is_err() {
+                return;
+            }
+        }
+        // A settings command and a process notification may share a wakeup.
+        loop {
+            match changes.try_recv() {
+                Ok(Some(next)) => {
+                    retry_seconds = 1;
+                    if next != settings {
+                        background.failed_apply = false;
+                        background.missing = 0;
+                        subscriptions = None;
+                    }
+                    settings = next;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    report(restore(&path));
+                    return;
+                }
             }
         }
     }
@@ -301,7 +534,21 @@ fn session_of(pid: u32) -> Option<u32> {
     (unsafe { ProcessIdToSessionId(pid, &mut session) } != 0).then_some(session)
 }
 
+#[cfg(test)]
 fn game_running(games: &[PathBuf]) -> Result<bool> {
+    find_game(games, &mut None)
+}
+
+fn matches_game(pid: u32, games: &[PathBuf]) -> bool {
+    let mut image = [0u16; 32_768];
+    process_image(pid, &mut image).is_some_and(|image| {
+        games
+            .iter()
+            .any(|path| same_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>(), image))
+    })
+}
+
+fn find_game(games: &[PathBuf], watch: &mut Option<OwnedHandle>) -> Result<bool> {
     let session = session_of(std::process::id()).context("Identify the Windows session")?;
     let candidates: Vec<_> = games
         .iter()
@@ -331,12 +578,29 @@ fn game_running(games: &[PathBuf]) -> Result<bool> {
         if candidates.iter().any(|(exe, _)| same_wide(exe, name))
             && session_of(entry.th32ProcessID) == Some(session)
         {
+            let pid = entry.th32ProcessID;
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION
+                        | windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+                    0,
+                    pid,
+                )
+            };
+            let waitable =
+                (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) });
             let mut image = [0u16; 32_768];
-            if let Some(path) = process_image(entry.th32ProcessID, &mut image)
+            let path = if let Some(process) = &waitable {
+                image_from_handle(process, &mut image)
+            } else {
+                process_image(pid, &mut image)
+            };
+            if let Some(path) = path
                 && candidates
                     .iter()
                     .any(|(_, registered)| same_wide(registered, path))
             {
+                *watch = waitable;
                 return Ok(true);
             }
         }
@@ -354,10 +618,16 @@ fn process_image(pid: u32, buffer: &mut [u16]) -> Option<&[u16]> {
     if process.is_null() {
         return None;
     }
-    let _process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    image_from_handle(&process, buffer)
+}
+
+fn image_from_handle<'a>(process: &OwnedHandle, buffer: &'a mut [u16]) -> Option<&'a [u16]> {
+    use std::os::windows::io::AsRawHandle;
     let mut length = buffer.len() as u32;
-    let success =
-        unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) };
+    let success = unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut length)
+    };
     (success != 0).then(|| &buffer[..length as usize])
 }
 
@@ -442,12 +712,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn temporary_start_subscription_is_filtered_and_escapes_names() {
+        assert!(start_query(&[], 7).is_none());
+        let query = start_query(
+            &[
+                PathBuf::from(r"C:\one\It's.exe"),
+                PathBuf::from(r"D:\two\It's.exe"),
+            ],
+            7,
+        )
+        .unwrap();
+        assert_eq!(
+            query,
+            r"SELECT * FROM Win32_ProcessStartTrace WHERE SessionID = 7 AND (ProcessName = 'It\'s.exe')"
+        );
+    }
+
+    #[test]
+    fn only_game_exit_confirmation_needs_brief_follow_ups() {
+        let mut state = BackgroundState::default();
+        assert_eq!(review_delay(&state), Duration::from_secs(10));
+        state.observe(true, true, || Ok(()), || panic!()).unwrap();
+        assert_eq!(review_delay(&state), RECONCILE);
+        for _ in 0..2 {
+            state
+                .observe(true, false, || panic!(), || panic!())
+                .unwrap();
+            assert_eq!(review_delay(&state), Duration::from_millis(250));
+        }
+        state.observe(true, false, || panic!(), || Ok(())).unwrap();
+        assert_eq!(review_delay(&state), RECONCILE);
+        assert!(!state.applied);
+    }
+
+    #[test]
+    fn partial_apply_is_rolled_back_once_until_game_exit() {
+        let mut state = BackgroundState::default();
+        let mut restored = 0;
+        assert!(
+            state
+                .observe(
+                    true,
+                    true,
+                    || anyhow::bail!("failed"),
+                    || {
+                        restored += 1;
+                        Ok(())
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(restored, 1);
+        for _ in 0..20 {
+            state.observe(true, true, || panic!(), || panic!()).unwrap();
+        }
+        for _ in 0..3 {
+            state
+                .observe(true, false, || panic!(), || panic!())
+                .unwrap();
+        }
+        state.observe(true, true, || Ok(()), || panic!()).unwrap();
+        assert!(state.applied);
+        state
+            .observe(true, false, || panic!(), || panic!())
+            .unwrap();
+        state.observe(true, true, || panic!(), || panic!()).unwrap();
+        state
+            .observe(
+                false,
+                false,
+                || panic!(),
+                || {
+                    restored += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(restored, 2);
+    }
+
+    #[test]
     fn matches_running_executable_by_full_path() {
         let current = std::env::current_exe().unwrap();
         let different = current
             .with_file_name("unused")
             .join(current.file_name().unwrap());
         assert!(game_running(&[current.clone(), different.clone()]).unwrap());
+        let mut process = None;
+        assert!(find_game(std::slice::from_ref(&current), &mut process).unwrap());
+        assert!(process.is_some());
+        assert!(matches_game(std::process::id(), &[current]));
+        assert!(!matches_game(
+            std::process::id(),
+            std::slice::from_ref(&different)
+        ));
         assert!(!game_running(&[different]).unwrap());
         assert!(same_path(Path::new("Game.exe"), Path::new("GAME.EXE")));
     }

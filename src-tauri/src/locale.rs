@@ -145,6 +145,13 @@ impl Language {
                 "Could not apply the taskbar style.",
                 "タスクバーの外観を変更できませんでした。",
             ),
+            "탐색기가 다시 시작돼 작업 표시줄 효과를 중단했어요. 설정은 유지됩니다." => {
+                tr(
+                    key,
+                    "Explorer restarted. The taskbar effect stopped. Your setting is saved.",
+                    "エクスプローラーが再起動したため、効果を停止しました。設定は保持されます。",
+                )
+            }
             "확인 중" => tr(key, "Checking", "確認中"),
             "업데이트 확인" => tr(key, "Check for updates", "更新を確認"),
             "업데이트 진행 중" => tr(key, "Installing update", "更新中"),

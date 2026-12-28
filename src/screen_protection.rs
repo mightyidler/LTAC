@@ -137,9 +137,7 @@ impl Sequence {
 }
 impl Sampler {
     pub fn reset(&mut self) {
-        self.last = None;
-        self.pending_active = None;
-        self.hotkey_until = None;
+        *self = Self::default();
     }
     pub fn update(
         &mut self,

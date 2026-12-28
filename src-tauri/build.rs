@@ -34,7 +34,7 @@ fn build_taskbar_extension(out: &std::path::Path) {
                 "/EHsc",
                 "/Fe:LtacTaskbarExtension.dll",
             ])
-            .arg(source)
+            .arg(&source)
             .args([
                 "/link",
                 "user32.lib",
@@ -53,7 +53,7 @@ fn build_taskbar_extension(out: &std::path::Path) {
                 "-o",
                 "LtacTaskbarExtension.dll",
             ])
-            .arg(source)
+            .arg(&source)
             .arg(exports)
             .args([
                 "-luser32",
@@ -69,6 +69,66 @@ fn build_taskbar_extension(out: &std::path::Path) {
             .expect("start the taskbar compiler")
             .success()
     );
+    // Exercise the native painter in its own test process, never in Explorer.
+    if std::env::var("PROFILE").as_deref() == Ok("debug") {
+        println!("cargo:rerun-if-changed=native/taskbar_xaml_test.manifest");
+        for name in ["taskbar_test", "taskbar_xaml_test"] {
+            println!("cargo:rerun-if-changed=native/{name}.cpp");
+            let mut test = compiler.to_command();
+            test.current_dir(out);
+            let source = source.with_file_name(format!("{name}.cpp"));
+            // A debug-only or mock-only test misses optimized WinRT dispatch failures.
+            if name == "taskbar_xaml_test" {
+                // WindowsXamlManager checks the host EXE's maxversiontested.
+                let manifest = source.with_extension("manifest");
+                if compiler.is_like_msvc() {
+                    test.args(["/O2", "/RTC-"]);
+                } else {
+                    std::fs::copy(manifest, out.join("xaml.manifest")).unwrap();
+                    std::fs::write(out.join("xaml.rc"), "1 24 \"xaml.manifest\"\n").unwrap();
+                    assert!(
+                        std::process::Command::new("windres")
+                            .current_dir(out)
+                            .args(["xaml.rc", "-O", "coff", "-o", "xaml.o"])
+                            .status()
+                            .expect("compile XAML test manifest")
+                            .success()
+                    );
+                    test.args(["-O3", "xaml.o"]);
+                }
+            }
+            if compiler.is_like_msvc() {
+                test.args(["/std:c++17", "/MT", "/EHsc"])
+                    .arg(format!("/Fe:{name}.exe"))
+                    .arg(&source)
+                    .args([
+                        "/link",
+                        "user32.lib",
+                        "ole32.lib",
+                        "oleaut32.lib",
+                        "uuid.lib",
+                        "runtimeobject.lib",
+                    ]);
+                if name == "taskbar_xaml_test" {
+                    let mut input = std::ffi::OsString::from("/MANIFESTINPUT:");
+                    input.push(source.with_extension("manifest"));
+                    test.args(["/MANIFEST:EMBED"]).arg(input);
+                }
+            } else {
+                test.args(["-std=c++17", "-static", "-o"])
+                    .arg(format!("{name}.exe"))
+                    .arg(source)
+                    .args([
+                        "-luser32",
+                        "-lole32",
+                        "-loleaut32",
+                        "-luuid",
+                        "-lruntimeobject",
+                    ]);
+            }
+            assert!(test.status().expect("compile taskbar tests").success());
+        }
+    }
 }
 
 // GPUI uses the same advances for measurement, wrapping, hit-testing and painting.

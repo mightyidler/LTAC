@@ -163,6 +163,25 @@ fn current_policy(state: &Desktop) -> Option<Policy> {
     })
 }
 
+fn prepare_input(
+    signal: Signal,
+    tracking: &mut bool,
+    register: impl FnOnce(bool) -> std::result::Result<(), String>,
+    report: impl FnOnce(String),
+) -> bool {
+    let need_wake = matches!(signal, Signal::Idle | Signal::Toggle);
+    if *tracking != need_wake && signal != Signal::Inhibited {
+        if let Err(error) = register(need_wake) {
+            report(error);
+            // A failed registration must block blanking, but a failed
+            // unregistration must never block restoration.
+            return !need_wake;
+        }
+        *tracking = need_wake;
+    }
+    true
+}
+
 pub(super) fn start(app: Backend, mut toggles: tokio::sync::mpsc::Receiver<()>) {
     tokio::spawn(async move {
         let state = app.state();
@@ -218,30 +237,28 @@ pub(super) fn start(app: Backend, mut toggles: tokio::sync::mpsc::Receiver<()>) 
             let Some(signal) = sampler.update(policy, input, toggled, now) else {
                 continue;
             };
-            let need_wake = matches!(signal, Signal::Idle | Signal::Toggle);
-            if tracking != need_wake && signal != Signal::Inhibited {
-                match state.screen_hotkey.set_input_enabled(need_wake) {
-                    Ok(()) => tracking = need_wake,
-                    Err(error) => {
-                        let _ = state
-                            .journal
-                            .clone()
-                            .record("panel_input_failed", json!({"error":error}));
-                        update(&state.view, &app, |s| {
-                            s.error = Some(
-                                "화면 보호 입력 감지를 시작하지 못했어요. LTAC를 다시 실행해주세요."
-                                    .into(),
-                            );
-                        });
-                        if signal == Signal::Idle {
-                            idle_clock.since = None;
-                            sampler.reset();
-                            continue;
-                        }
-                    }
-                }
+            if !prepare_input(
+                signal,
+                &mut tracking,
+                |enabled| state.screen_hotkey.set_input_enabled(enabled),
+                |error| {
+                    let _ = state
+                        .journal
+                        .clone()
+                        .record("panel_input_failed", json!({"error":error}));
+                    update(&state.view, &app, |s| {
+                        s.error = Some(
+                            "화면 보호 입력 감지를 시작하지 못했어요. LTAC를 다시 실행해주세요."
+                                .into(),
+                        );
+                    });
+                },
+            ) {
+                idle_clock.since = None;
+                sampler.reset();
+                continue;
             }
-            if need_wake {
+            if matches!(signal, Signal::Idle | Signal::Toggle) {
                 idle_clock.since = None;
             }
             // Edges only: enough evidence to explain a missed timeout without
@@ -369,6 +386,47 @@ pub(super) async fn set_screen_protection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_and_automatic_blanking_both_require_input_tracking() {
+        let mut tracking = false;
+        for signal in [Signal::Toggle, Signal::Idle] {
+            assert!(!prepare_input(
+                signal,
+                &mut tracking,
+                |_| Err("failed".into()),
+                |_| {}
+            ));
+            assert!(!tracking);
+        }
+        assert!(prepare_input(
+            Signal::Toggle,
+            &mut tracking,
+            |_| Ok(()),
+            |_| panic!()
+        ));
+        assert!(tracking);
+        assert!(prepare_input(
+            Signal::Inhibited,
+            &mut tracking,
+            |_| panic!(),
+            |_| panic!()
+        ));
+        assert!(prepare_input(
+            Signal::Active,
+            &mut tracking,
+            |_| Err("failed".into()),
+            |_| {}
+        ));
+        assert!(tracking);
+        assert!(prepare_input(
+            Signal::Disabled,
+            &mut tracking,
+            |_| Ok(()),
+            |_| panic!()
+        ));
+        assert!(!tracking);
+    }
+
     #[test]
     fn system_activity_and_inhibition_restart_the_idle_delay() {
         let mut clock = IdleClock::default();

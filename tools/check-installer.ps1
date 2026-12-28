@@ -27,7 +27,9 @@ function Run-Installer([string]$Path, [string]$Arguments) {
 for ($attempt = 1; $attempt -le 2; $attempt++) {
     if (-not (Test-Path -LiteralPath $legacyRun)) { $null = New-Item -Path $legacyRun -Force }
     Set-ItemProperty -LiteralPath $legacyRun -Name LTAC -Value '"C:\Old Build\LTAC.exe" --background'
+    if ($attempt -eq 2 -and $app.HasExited) { throw 'Expected a live desktop before upgrade.' }
     Run-Installer $installerPath '/S'
+    if ($attempt -eq 2 -and -not $app.WaitForExit(5000)) { throw 'Setup left the previous desktop running.' }
     $service = Get-Service LTACPower
     if ($service.Status -ne 'Running') { throw 'Installed service is not running.' }
     if ($service.DisplayName -cne 'LTAC') { throw 'Installed service display name must be LTAC.' }
@@ -83,8 +85,9 @@ for ($attempt = 1; $attempt -le 2; $attempt++) {
             }
             if (-not $discovered) { throw 'First-run desktop discovery did not complete; inspect the startup operation lock.' }
             Write-Output 'Installed desktop: first-run discovery completed without pairing or TV power commands.'
-        } finally {
+        } catch {
             if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+            throw
         }
     }
 }

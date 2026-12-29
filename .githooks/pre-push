@@ -14,7 +14,7 @@ while read local_ref local_sha remote_ref remote_sha; do
         echo "Commit your changes and check out the commit being pushed before pushing main or a version tag." >&2
         exit 1
       fi
-      npm run verify:ui || exit $?
+      cargo xtask verify-ui || exit $?
       break
       ;;
   esac

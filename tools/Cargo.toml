@@ -1,0 +1,21 @@
+[package]
+name = "ltac-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+minisign = "0.9.1"
+minisign-verify = "0.2"
+regex = "1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.dev.package."*"]
+opt-level = 1

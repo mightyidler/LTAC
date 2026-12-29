@@ -3,16 +3,16 @@
 param()
 $ErrorActionPreference = 'Stop'
 $workspace = Split-Path -Parent $PSScriptRoot
-$manifest = Join-Path $workspace 'src-tauri/examples/check_native_frame.manifest'
-$binary = Join-Path $workspace 'src-tauri/target/debug/examples/check_native_frame.exe'
+$manifest = Join-Path $workspace 'desktop/examples/check_native_frame.manifest'
+$binary = Join-Path $workspace 'desktop/target/debug/examples/check_native_frame.exe'
 $kitRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
 $manifestTool = Get-ChildItem -LiteralPath $kitRoot -Filter mt.exe -Recurse |
     Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending |
     Select-Object -First 1 -ExpandProperty FullName
 if (-not $manifestTool) { throw 'Windows SDK x64 Manifest Tool (mt.exe) is required.' }
-& cargo build --manifest-path (Join-Path $workspace 'src-tauri/Cargo.toml') --example check_native_frame --locked
+& cargo build --manifest-path (Join-Path $workspace 'desktop/Cargo.toml') --example check_native_frame --locked
 if ($LASTEXITCODE) { throw 'Native verification build failed.' }
-# Cargo examples do not receive Tauri application resources automatically.
+# Cargo examples do not receive desktop application resources automatically.
 & $manifestTool -manifest $manifest "-outputresource:$binary;#1"
 if ($LASTEXITCODE) { throw 'Could not embed the test window manifest.' }
 $evidence = Join-Path $workspace 'local'

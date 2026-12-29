@@ -5,12 +5,12 @@
     "publicKey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVFNjM2NkE0OEYzNzlERjMKUldUem5UZVBwR1pqN282Wm5icVhHd2YvSXF5aHV5Tm5mVythc2x1OG9YcnB6M0VGbm81TWtkSDEK"
   },
   "resources": {
-    "LTAC.exe": "src-tauri/target/release/LTAC.exe",
+    "LTAC.exe": "desktop/target/release/LTAC.exe",
     "ltac-service.exe": "target/release/ltac-service.exe",
     "ltac-cli.exe": "target/release/ltac.exe",
     "LTAC.ico": "resources/icons/app/icon.ico",
-    "Pretendard-OFL.txt": "resources/public/fonts/pretendard/OFL.txt",
-    "GPUI-Renderer-LICENSE.txt": "src-tauri/vendor/gpui_renderer_d3d11/LICENSE-APACHE",
+    "Pretendard-OFL.txt": "resources/fonts/pretendard/OFL.txt",
+    "GPUI-Renderer-LICENSE.txt": "desktop/vendor/gpui_renderer_d3d11/LICENSE-APACHE",
     "Manage-Service.ps1": "tools/Manage-Service.ps1",
     "Update-LTAC.ps1": "tools/Update-LTAC.ps1"
   }

@@ -1,9 +1,7 @@
 /target/
 /local/
-/node_modules/
-/web-dist/
-/src-tauri/target/
-/src-tauri/gen/
+/tools/target/
+/desktop/target/
 /releases/
 *.jsonl
 *.lock.tmp
@@ -37,7 +35,6 @@
 *.zip
 *.7z
 *.sig
-*.tsbuildinfo
 config.json
 config.*.json
 service-config.json
@@ -49,6 +46,4 @@ Thumbs.db
 .vscode/
 coverage/
 test-results/
-playwright-report/
-**/WebView2/
 

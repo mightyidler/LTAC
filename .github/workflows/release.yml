@@ -19,10 +19,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          cache: npm
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.101.0'
@@ -34,25 +30,17 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            src-tauri/target
+            desktop/target
+            tools/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
-      - run: npm ci
-      - run: npm run check:repository
-      - run: node tools/check-repository.mjs --history
       - name: Verify matching versions and tag
         shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $version = (Get-Content installer/release.json -Raw | ConvertFrom-Json).version
           if ($env:GITHUB_REF_TYPE -ne 'tag' -or $env:GITHUB_REF_NAME -ne "v$version") { throw 'Run this workflow against the matching version tag.' }
-          node tools/check-release.mjs
-      - run: cargo fmt --all -- --check
-      - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: npm run core:release
-      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-      - run: cargo test --locked --all-targets
-      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --all-targets
+      - run: cargo xtask check --history
+      - run: cargo xtask verify
       - name: Save verified build dependencies
         if: steps.rust-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -61,24 +49,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            src-tauri/target
+            desktop/target
+            tools/target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
       - name: Install NSIS compiler
         run: choco install nsis --yes --no-progress
       - name: Build and sign installer including power service
-        run: npm run desktop:release
+        run: .\tools\target\debug\ltac-tools.exe package
         env:
           LTAC_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           LTAC_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-      - name: Verify packaged resources and generate manifest
-        shell: pwsh
-        run: |
-          $version = (Get-Content installer/release.json -Raw | ConvertFrom-Json).version
-          $installer = Get-Item "local/release/LTAC_${version}_x64-setup.exe"
-          if (-not $installer) { throw 'Installer missing' }
-          node tools/check-release.mjs --package
-          node tools/verify-update.mjs $installer.FullName
-          node tools/publish-update.mjs $installer.FullName
+      - name: Verify packaged resources, signature and update manifest
+        run: cargo xtask check-package
       - name: Verify actual installer and first-run desktop lifecycle
         shell: pwsh
         run: |
@@ -89,7 +71,7 @@ jobs:
       - name: Upload verified installer, signature and update manifest
         shell: pwsh
         run: |
-          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $version = (Get-Content installer/release.json -Raw | ConvertFrom-Json).version
           $installer = "local/release/LTAC_${version}_x64-setup.exe"
           $draft = gh release view "$env:GITHUB_REF_NAME" --json isDraft --jq .isDraft
           if ($LASTEXITCODE -ne 0) {
@@ -105,26 +87,3 @@ jobs:
         run: gh release edit "$env:GITHUB_REF_NAME" --draft=false --latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # Old installed clients still read raw main/update.json. Point them to the
-      # first release using release assets once, then never write main again.
-      - name: Migrate legacy updater endpoint once
-        shell: bash
-        run: |
-          cp local/release/update.json "$RUNNER_TEMP/ltac-update.json"
-          git fetch origin main
-          git checkout -B main origin/main
-          if node --input-type=module -e "import fs from 'node:fs'; process.exit(JSON.parse(fs.readFileSync('update.json', 'utf8')).release_asset_migration ? 0 : 1)"; then
-            echo "Legacy updater already migrated; main is unchanged."
-            exit 0
-          fi
-          cp "$RUNNER_TEMP/ltac-update.json" update.json
-          node --input-type=module -e "import fs from 'node:fs'; const m=JSON.parse(fs.readFileSync('update.json', 'utf8')); m.release_asset_migration=true; fs.writeFileSync('update.json', JSON.stringify(m,null,2)+'\n')"
-          git config user.name 'github-actions[bot]'
-          git config user.email 'github-actions[bot]@users.noreply.github.com'
-          git add update.json
-          git diff --staged --quiet || git commit -m "chore: migrate legacy updater to release assets"
-          for attempt in 1 2 3; do
-            git push origin HEAD:main && exit 0
-            git pull --rebase origin main || exit 1
-          done
-          exit 1

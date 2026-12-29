@@ -145,13 +145,13 @@ Section "LTAC"
   !insertmacro Service Stop
   StrCpy $UpdatePaused 0
   ClearErrors
-  File "..\src-tauri\target\release\LTAC.exe"
+  File "..\desktop\target\release\LTAC.exe"
   File "..\target\release\ltac-service.exe"
   File "..\tools\Update-LTAC.ps1"
   File "/oname=ltac-cli.exe" "..\target\release\ltac.exe"
   File "/oname=LTAC.ico" "..\resources\icons\app\icon.ico"
-  File "/oname=Pretendard-OFL.txt" "..\resources\public\fonts\pretendard\OFL.txt"
-  File "/oname=GPUI-Renderer-LICENSE.txt" "..\src-tauri\vendor\gpui_renderer_d3d11\LICENSE-APACHE"
+  File "/oname=Pretendard-OFL.txt" "..\resources\fonts\pretendard\OFL.txt"
+  File "/oname=GPUI-Renderer-LICENSE.txt" "..\desktop\vendor\gpui_renderer_d3d11\LICENSE-APACHE"
   ${If} ${Errors}
     SetErrorLevel 1
     Abort "LTAC files could not be installed."

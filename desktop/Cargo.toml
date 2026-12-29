@@ -1,0 +1,48 @@
+[package]
+name = "ltac-desktop"
+version = "0.2.5"
+edition = "2024"
+description = "LG TV Auto Control"
+
+[[bin]]
+name = "LTAC"
+path = "src/main.rs"
+
+[build-dependencies]
+cc = "1"
+winresource = "0.1"
+woff2-patched = "0.4"
+
+[dependencies]
+ltac = { path = ".." }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+gpui = { version = "0.3", default-features = false }
+gpui_platform = "0.3"
+gpui_renderer_d3d11 = "0.3"
+gpui-component = "1.1"
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
+tray-icon = "0.21"
+winreg = "0.55"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+semver = "1"
+minisign-verify = "0.2"
+base64 = "0.22"
+windows = { version = "0.62", features = ["Win32_Graphics_Dwm", "Win32_System_Com", "Win32_System_Wmi", "Win32_UI_Accessibility", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_System_Power", "Win32_Security", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_RemoteDesktop", "Win32_Graphics_Gdi"] }
+
+[dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
